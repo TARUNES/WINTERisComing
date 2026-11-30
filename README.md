@@ -41,7 +41,7 @@ docker compose up --build   # serves on http://localhost:8000
 
 ---
 
-## 🎨 Design — the "Whisper" theme
+## 🎨 Design 
 
 Light, airy, frosted-glass UI: soft lavender/teal gradient canvas, glass
 panels, gentle shadows, a calm indigo accent. Large touch targets and a big
@@ -54,7 +54,7 @@ approvals) on the right.
 ## 🧱 Architecture
 
 ```
-Browser (Web Speech STT/TTS + Whisper-theme UI)
+Browser (Web Speech STT/TTS)
    │  transcript + confidence (JSON)
    ▼
 FastAPI ── IntentExtractor ── RetrievalService (TF-IDF default / optional embeddings)
@@ -83,43 +83,6 @@ down-too-long), `clarify` (low confidence / ambiguous machine), and the normal
 | GET | `/machines` `/inventory` `/workorders` `/whatsapp` `/knowledge` | views |
 | GET | `/demo/scenarios` · `/health` | demo data + status |
 
----
-
-## 🎬 Record a 2-minute demo video
-
-1. Start the server and open the app in a maximised browser window.
-2. Start your screen recorder (Windows: **Win + Alt + R** via Xbox Game Bar, or OBS).
-3. Click **▶ Play 2-min demo**. It runs all three scenarios hands-free with
-   on-screen captions and auto-switches the data tabs — about 2 minutes.
-4. Stop recording. A full shot-by-shot script with voiceover is in
-   [`docs/demo_script.md`](docs/demo_script.md).
-
-Tip: reset to a clean state first with `make reset` (or delete `shopfloor.db`).
-
----
-
-## ✅ What's real vs. 🟡 mocked (honest list)
-
-**Real in this prototype**
-- FastAPI backend, SQLite storage, seeded shop-floor data.
-- Hybrid retrieval that always returns a **cited source** (TF-IDF, pure Python).
-- Tanglish keyword/intent extraction (machine id, symptoms, danger, priority).
-- Safety escalation, machine disambiguation, confirm-before-commit.
-- Work-order creation, part reservation, learning loop with approval.
-- Browser Web Speech API for STT + TTS (where the browser supports it).
-
-**🟡 Mocked / simplified (clearly marked in code)**
-- **STT/TTS**: browser Web Speech API. Production → push-to-talk + noise-robust
-  ASR tuned for ~85 dB, with word-level confidence (see `app/static/app.js`).
-- **Embeddings**: TF-IDF by default; `sentence-transformers` is used only if
-  already installed locally. Production → a real vector DB (`app/retrieval.py`).
-- **WhatsApp**: writes to a mock `whatsapp_log` and prints. Real Twilio/WhatsApp
-  Business API hook is behind `ENABLE_WHATSAPP` (see `app/notify.py`).
-- **Tanglish NLU**: rule/keyword based, not a trained model — new spellings or
-  phrasings may be missed (limits documented in `app/intent.py`).
-- No auth, no multi-tenancy, no telephony — by design for the prototype.
-
----
 
 ## ⚙️ Configuration (`.env`, all optional)
 
