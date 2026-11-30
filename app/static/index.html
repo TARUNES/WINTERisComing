@@ -1,0 +1,122 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ShopFloor Voice</title>
+  <link rel="stylesheet" href="/static/style.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="logo">🛠️</span>
+      <div>
+        <h1>ShopFloor Voice</h1>
+        <p class="tag">Pesunga, fix pannunga, file pannunga — Tanglish voice agent</p>
+      </div>
+    </div>
+    <div class="status" id="engineStatus">connecting…</div>
+  </header>
+
+  <main class="layout">
+    <!-- LEFT: voice console -->
+    <section class="panel console">
+      <div class="mic-wrap">
+        <button id="micBtn" class="mic" aria-label="Push to talk">
+          <span class="mic-icon">🎙️</span>
+          <span class="mic-label">Push&nbsp;to&nbsp;Talk</span>
+        </button>
+        <p class="hint">Pidichu pesunga (push-to-talk). 85 dB noise ku listen mattum pannum.</p>
+      </div>
+
+      <label class="field">
+        <span>Transcript (Tanglish)</span>
+        <textarea id="transcript" rows="3"
+          placeholder="Anna, CNC 3 la spindle la vibration sound varudhu, coolant um leak aagudhu"></textarea>
+      </label>
+      <div class="row">
+        <label class="field grow">
+          <span>Mic confidence (noise sim): <b id="confVal">0.95</b></span>
+          <input id="confidence" type="range" min="0" max="1" step="0.05" value="0.95" />
+        </label>
+        <button id="sendBtn" class="primary">Diagnose</button>
+      </div>
+
+      <div class="demo">
+        <span class="demo-label">Demo mode (no mic needed):</span>
+        <div class="demo-btns">
+          <button id="playReel" class="play-demo">▶ Play 2-min demo</button>
+        </div>
+        <div id="demoBtns" class="demo-btns"></div>
+      </div>
+
+      <div id="agent" class="agent hidden">
+        <div class="agent-head">
+          <span class="badge" id="agentAction">—</span>
+          <button id="speakBtn" class="ghost" title="Replay voice">🔊 Speak</button>
+        </div>
+        <p id="agentReply" class="agent-reply"></p>
+        <ul id="sources" class="sources"></ul>
+      </div>
+
+      <!-- clarify -->
+      <div id="clarify" class="clarify hidden">
+        <p id="clarifyQ" class="agent-reply"></p>
+        <div id="clarifyBtns" class="demo-btns"></div>
+      </div>
+
+      <!-- work order draft -->
+      <div id="draftCard" class="draft hidden">
+        <h3>Work order draft <span class="muted">(nothing filed yet)</span></h3>
+        <p id="readBack" class="readback"></p>
+        <div class="draft-grid">
+          <label>Machine<input id="d_machine" readonly /></label>
+          <label>Symptom<input id="d_symptom" readonly /></label>
+          <label>Priority
+            <select id="d_priority">
+              <option>high</option><option>medium</option><option>low</option>
+            </select>
+          </label>
+          <label>Technician<input id="d_tech" /></label>
+          <label>Part<input id="d_part" readonly /></label>
+          <label>Manual page<input id="d_page" readonly /></label>
+        </div>
+        <div class="row">
+          <input id="correctionText" placeholder='Correct by voice: "Illa, medium priority"' />
+          <button id="correctBtn" class="ghost">Apply correction</button>
+        </div>
+        <div class="row">
+          <button id="confirmBtn" class="primary big">✅ Confirm &amp; file</button>
+        </div>
+      </div>
+
+      <!-- post repair learning -->
+      <div id="learnCard" class="draft hidden">
+        <h3>After repair — add to knowledge base</h3>
+        <textarea id="whatWorked" rows="2" placeholder="Enna fix pannineenga? eg: Bearing maathinaen, sound poiduchu"></textarea>
+        <div class="row">
+          <input id="learnParts" placeholder="Parts used (sku, optional)" />
+          <button id="learnSubmit" class="ghost">Submit for approval</button>
+        </div>
+        <p id="learnMsg" class="muted"></p>
+      </div>
+    </section>
+
+    <!-- RIGHT: shop floor data -->
+    <section class="panel data">
+      <nav class="tabs">
+        <button class="tab active" data-tab="machines">Machines</button>
+        <button class="tab" data-tab="inventory">Inventory</button>
+        <button class="tab" data-tab="workorders">Work orders</button>
+        <button class="tab" data-tab="whatsapp">WhatsApp</button>
+        <button class="tab" data-tab="approvals">Approvals</button>
+      </nav>
+      <div id="tabBody" class="tab-body">loading…</div>
+    </section>
+  </main>
+
+  <div id="reelCaption" class="reel-caption hidden"></div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,13 @@
+services:
+  shopfloor-voice:
+    build: .
+    ports:
+      - "8000:8000"
+    environment:
+      # All integrations default to MOCK. Flip these to go live.
+      ENABLE_WHATSAPP: "false"
+      DOWN_TOO_LONG_MINUTES: "120"
+      CONFIDENCE_THRESHOLD: "0.6"
+    # Persist the SQLite DB outside the container (optional).
+    # volumes:
+    #   - ./shopfloor.db:/app/shopfloor.db
