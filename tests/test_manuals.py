@@ -238,6 +238,21 @@ def test_every_curated_highlight_is_on_its_real_page():
 STATIC = Path(__file__).resolve().parent.parent / "app" / "static"
 
 
+def test_qr_uses_wifi_address_when_shared_on_lan(fresh, monkeypatch):
+    import dataclasses
+    m = fresh.main
+    local = {"Host": "127.0.0.1:8000"}
+    # Not shared: the QR keeps the address the console was opened on.
+    assert fresh.client.get("/api/qr?machine_id=CNC-3", headers=local).json()["base"].startswith("http://127.0.0.1")
+    monkeypatch.setattr(m, "settings", dataclasses.replace(m.settings, bind_host="0.0.0.0",
+                                                           bind_port=8000, public_base_url=""))
+    monkeypatch.setattr(m, "lan_ip", lambda: "192.168.0.3")
+    assert fresh.client.get("/api/qr?machine_id=CNC-3", headers=local).json()["base"] == "http://192.168.0.3:8000"
+    # An explicit https tunnel always wins.
+    r = fresh.client.get("/api/qr?machine_id=CNC-3&base=https://x.trycloudflare.com", headers=local).json()
+    assert r["base"] == "https://x.trycloudflare.com"
+
+
 def test_operator_and_console_render_the_manual():
     index = (STATIC / "index.html").read_text(encoding="utf-8")
     app_js = (STATIC / "app.js").read_text(encoding="utf-8")

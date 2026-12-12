@@ -96,13 +96,27 @@ switch ($Task) {
     return
   }
   "phone" {
-    $cf = Get-Command cloudflared -ErrorAction SilentlyContinue
-    if (-not $cf) {
-      "cloudflared is not installed. Install it, then reopen this terminal:"
-      "  winget install Cloudflare.cloudflared"
-      exit 1
-    }
+    # Public HTTPS link (phone mics need HTTPS). Uses cloudflared from PATH, else
+    # var\bin\cloudflared.exe, downloading Cloudflare's signed release if missing.
     New-Item -ItemType Directory -Force -Path $Var | Out-Null
+    $cfPath = (Get-Command cloudflared -ErrorAction SilentlyContinue).Source
+    if (-not $cfPath) {
+      $cfPath = Join-Path $Var "bin\cloudflared.exe"
+      if (-not (Test-Path $cfPath)) {
+        "Downloading cloudflared (about 55 MB, once)..."
+        New-Item -ItemType Directory -Force -Path (Split-Path $cfPath) | Out-Null
+        curl.exe -sL -o $cfPath --max-time 300 "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-amd64.exe"
+        if ((Get-AuthenticodeSignature $cfPath).Status -ne "Valid") {
+          Remove-Item $cfPath -ErrorAction SilentlyContinue
+          throw "cloudflared download failed its signature check. Install it with: winget install Cloudflare.cloudflared"
+        }
+      }
+    }
+    $cf = @{ Source = $cfPath }
+    # Stop a tunnel left over from an earlier run.
+    Get-CimInstance Win32_Process -Filter "Name='cloudflared.exe'" -ErrorAction SilentlyContinue |
+      Where-Object { $_.CommandLine -match "127\.0\.0\.1:$Port" } |
+      ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
     $outLog = Join-Path $Var "cloudflared.out.log"
     $errLog = Join-Path $Var "cloudflared.err.log"
     Remove-Item -ErrorAction SilentlyContinue $outLog, $errLog
@@ -126,9 +140,21 @@ switch ($Task) {
       exit 1
     }
     Set-Content -Path (Join-Path $Var "phone_url.txt") -Value $url
-    "Phone URL: $url   (saved to var\phone_url.txt)"
-    "Paste it in the console: Start > Phone QR > Base URL, and set PUBLIC_BASE_URL=$url in .env."
-    "The tunnel keeps running (PID $($proc.Id)). Stop it with: Stop-Process -Id $($proc.Id)"
+    # Restart the server with this link as its public address, so every QR code
+    # and the phone screen use HTTPS. The process env wins over .env.
+    $target = if ($Db) { $Db } elseif (Test-Path (Join-Path $Var "demo.db")) { "var/demo.db" } else { "var/final_demo.db" }
+    $env:PUBLIC_BASE_URL = $url
+    Stop-Serve
+    Start-Serve $target | Out-Null
+    [void](Wait-Health 45)
+    Remove-Item Env:PUBLIC_BASE_URL -ErrorAction SilentlyContinue
+    ""
+    "  Open on the phone:  $url"
+    "  QR sheet:           $url/qr/sheet   (QR codes now point at this link)"
+    "  Server db:          $target"
+    ""
+    "The link works while this laptop and the tunnel run (tunnel PID $($proc.Id))."
+    "It changes every time you run this. Stop the tunnel: Stop-Process -Id $($proc.Id)"
     return
   }
   default      { "Tasks: install run test lint eval smoke live-check docker reset ci serve demo phone manuals" }

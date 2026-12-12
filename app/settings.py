@@ -92,6 +92,9 @@ class Settings:
     cost_inr_per_million_out: float = _float("COST_INR_PER_MILLION_TOKENS_OUT", 0.0)
     downtime_cost_inr_per_min: float = _float("DOWNTIME_COST_INR_PER_MIN", 0.0)
     public_base_url: str = _env("PUBLIC_BASE_URL", "")
+    # Set by scripts/serve.ps1: the address uvicorn listens on (0.0.0.0 = Wi-Fi too).
+    bind_host: str = _env("SHOPFLOOR_BIND", "")
+    bind_port: int = _int("SHOPFLOOR_PORT", 8000)
     telegram_bot_token: str = _env("TELEGRAM_BOT_TOKEN", "")
     telegram_chat_ids: str = _env("TELEGRAM_CHAT_IDS", "")
     supervisor_telegram_chat_id: str = _env("SUPERVISOR_TELEGRAM_CHAT_ID", "")

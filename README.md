@@ -247,7 +247,11 @@ confirm, close-out, bad token, wrong origin, oversized frames, concurrency cap,
 Live outage and session cap. CI (`.github/workflows/ci.yml`) runs lint, tests,
 the offline evaluation and a Docker health check.
 
+<<<<<<< HEAD
 ## Real vs mocked vs not verified
+=======
+## 🎨 Design 
+>>>>>>> 013997808b37b9c490bc78c50ac800cf8e2cecd7
 
 **Real and tested:** everything in the rules table; six-language safety and
 numbers; Gemini text, embeddings and audio clips; Gemini Live call through the
@@ -265,7 +269,22 @@ Android or iOS phone; recognition accuracy at a real 85 dB; time-to-first-voice
 on a factory network; Telugu, Kannada and Malayalam spoken through Live (they
 pass text and safety tests); live model availability for other keys and regions.
 
+<<<<<<< HEAD
 ## Limits
+=======
+```
+Browser (Web Speech STT/TTS)
+   │  transcript + confidence (JSON)
+   ▼
+FastAPI ── IntentExtractor ── RetrievalService (TF-IDF default / optional embeddings)
+   │            │                     │
+   │        SafetyGuard           KnowledgeBase (SQLite, seeded from data/*.json)
+   │            │
+   └── Dialog state machine ── diagnose → draft → correct → confirm → commit
+                                   │                    (writes happen ONLY here)
+              WorkOrders · Inventory reservation · WhatsApp log (SQLite)
+```
+>>>>>>> 013997808b37b9c490bc78c50ac800cf8e2cecd7
 
 - Hazard and intent rules are keyword lists. They err toward false alarms;
   extend `app/languages.py` and `data/eval/hazards.json` together.
@@ -286,5 +305,18 @@ See `.env.example`; every variable is documented there. The important ones:
 `MAX_CONCURRENT_CALLS`, `RATE_LIMIT_PER_MINUTE`, `TELEGRAM_*`,
 `COST_INR_PER_MILLION_TOKENS_IN/OUT`.
 
+<<<<<<< HEAD
 Demo script and rehearsal checklist: [docs/demo_script.md](docs/demo_script.md).
 What is synthetic in the demo database, and how each KPI is computed: [docs/DEMO_DATA.md](docs/DEMO_DATA.md).
+=======
+
+## ⚙️ Configuration (`.env`, all optional)
+
+| Var | Default | Meaning |
+|-----|---------|---------|
+| `ENABLE_WHATSAPP` | `false` | `true` + Twilio creds to send real messages |
+| `DOWN_TOO_LONG_MINUTES` | `120` | auto-escalate if a machine is down longer |
+| `CONFIDENCE_THRESHOLD` | `0.6` | below this, always confirm / disambiguate |
+
+See `.env.example`.
+>>>>>>> 013997808b37b9c490bc78c50ac800cf8e2cecd7

@@ -7,6 +7,9 @@ $Py = Join-Path $Root ".venv\Scripts\python.exe"
 if (-not (Test-Path $Py)) { throw "Missing $Py. Run .\tasks.ps1 install first." }
 $DbPath = if ([System.IO.Path]::IsPathRooted($Db)) { $Db } else { Join-Path $Root $Db }
 $env:SHOPFLOOR_DB = $DbPath
+# Lets the app print the laptop's Wi-Fi address on QR codes when shared (0.0.0.0).
+$env:SHOPFLOOR_BIND = $HostName
+$env:SHOPFLOOR_PORT = "$Port"
 $Var = Join-Path $Root "var"
 New-Item -ItemType Directory -Force -Path $Var | Out-Null
 $Log = Join-Path $Var "server.log"

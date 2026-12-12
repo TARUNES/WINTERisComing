@@ -10,6 +10,7 @@ from __future__ import annotations
 import html
 import io
 import json
+import socket
 import time
 from pathlib import Path
 from urllib.parse import quote, urlsplit
@@ -556,6 +557,21 @@ def clean_base(base: str | None) -> str | None:
     return base.rstrip("/")
 
 
+LOOPBACK = ("127.0.0.1", "localhost", "::1")
+
+
+def lan_ip() -> str | None:
+    """This laptop's Wi-Fi/LAN IPv4. A UDP connect picks the outgoing interface
+    without sending any packet."""
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("10.255.255.255", 1))
+            ip = s.getsockname()[0]
+        return None if ip.startswith("127.") else ip
+    except OSError:
+        return None
+
+
 def _qr_base(request: Request, base: str | None) -> str:
     explicit = clean_base(base)
     if explicit:
@@ -564,7 +580,15 @@ def _qr_base(request: Request, base: str | None) -> str:
         configured = clean_base(settings.public_base_url)
     except HTTPException:
         configured = None
-    return configured or str(request.base_url).rstrip("/")
+    if configured:
+        return configured
+    # Console opened on the laptop as 127.0.0.1, but the server is shared on
+    # Wi-Fi: a phone cannot reach 127.0.0.1, so print the laptop's LAN address.
+    if request.url.hostname in LOOPBACK and settings.bind_host in ("0.0.0.0", "::"):
+        ip = lan_ip()
+        if ip:
+            return f"http://{ip}:{settings.bind_port}"
+    return str(request.base_url).rstrip("/")
 
 
 @app.get("/api/qr")
