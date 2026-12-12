@@ -173,8 +173,9 @@ On the same Wi-Fi without a tunnel, `-HostName 0.0.0.0` serves `http://<laptop-i
 (QR codes use the laptop's Wi-Fi address automatically), but the phone will block the mic on
 plain HTTP.
 
-**Using the call:** tap the mic once and talk; tap again to end. Press-and-hold is only used
-when live voice is unavailable (the pill shows *Push-to-talk*).
+**Using the call:** tap the mic once and talk; tap again to end. The mic works the same way
+when live voice is unavailable (the pill shows *Push-to-talk* or *Browser*): tap, speak one
+report, tap again to send.
 
 ---
 
@@ -312,7 +313,7 @@ Gemini Live replies in the operator's own mix; the language selector sets the de
 |---|---|---|
 | Live call | Tap once, talk naturally, interrupt anytime | Gemini Live, HTTPS mic |
 | Chat | Type in the same session; replies can be read aloud | nothing |
-| Push-to-talk | Hold the mic; Gemini audio clip or browser speech | mic |
+| Push-to-talk | Tap to record, tap to send; Gemini audio clip or browser speech | mic |
 | Scenarios | One tap in Options | nothing |
 
 All modes share the same server path, gate and commit; the app drops down automatically.

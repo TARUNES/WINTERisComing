@@ -93,7 +93,7 @@ listed.
 ## Fallback ladder on stage
 1. **Live voice** (Gemini Live): needs network + `LIVE_BACKEND=genai`.
 2. **Chat** (speech-bubble button) over the same session: same tools, same gate.
-3. **Push-to-talk**: press and hold the mic button; Gemini clip or browser speech.
+3. **Push-to-talk**: tap the mic, speak, tap again to send; Gemini clip or browser speech.
 4. **Scenarios** in the **⋯** sheet: one tap runs a full call.
 
 All four use the same gate and commit path. The mode pill on the operator

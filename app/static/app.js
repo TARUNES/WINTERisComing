@@ -1,13 +1,13 @@
 // ShopFloor Voice operator screen.
 // One session carries live voice (16 kHz PCM up, 24 kHz down) and chat.
-// Fallback: live call -> hold-to-talk (browser speech / Gemini clip) -> chat -> HTTP flow.
+// Fallback: live call -> tap-to-talk (browser speech / Gemini clip) -> chat -> HTTP flow.
 // The server enforces every rule; this file only renders.
 (function () {
   "use strict";
 
   const $ = (id) => document.getElementById(id);
   const LOCALES = { ta: "ta-IN", hi: "hi-IN", en: "en-IN", te: "te-IN", kn: "kn-IN", ml: "ml-IN" };
-  const IDLE = { live: "Tap", ptt: "Hold", browser: "Hold", typed: "Type", scripted: "Hold" };
+  const IDLE = { live: "Tap", ptt: "Tap", browser: "Tap", typed: "Type", scripted: "Tap" };
   const PILL = { live: "Live", call: "00:00", ptt: "Push-to-talk", browser: "Browser", typed: "Chat",
     scripted: "Offline" };
 
@@ -488,7 +488,7 @@
         if (ev.code === "live_unavailable") {
           stopCall();
           setMode(modes.push_to_talk ? "ptt" : "browser");
-          sys("Live off · hold to talk", "warn");
+          sys("Live off · tap to talk", "warn");
         } else if (ev.code === "session_cap") sys("Time limit", "warn");
         else sys(ev.message || "Error", "warn");
         break;
@@ -744,7 +744,7 @@
     setState("idle");
   }
 
-  // ------------------------------------------------------------ hold-to-talk
+  // ------------------------------------------------------------ tap-to-talk
   const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
   let recog = null;
   let holding = false;
@@ -815,23 +815,20 @@
     }
   }
 
-  // main button: tap = live call; hold = push-to-talk
+  // main button: tap to start, tap again to stop, in every mode. Live mode runs a
+  // call; the fallbacks record one report (browser speech also stops on silence).
+  // Click also fires for Enter/Space, so the keyboard works the same way.
   const live = () => modes.voice === "live" && mode !== "ptt" && mode !== "browser" && mode !== "typed";
   $("callBtn").addEventListener("click", () => {
-    if (!live()) return;
+    if (!live()) {
+      if (holding) stopHold();
+      else startHold();
+      return;
+    }
     if (calling) {
       if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: "end" }));
       else teardown();
     } else startCall();
-  });
-  $("callBtn").addEventListener("pointerdown", (e) => { if (!live()) { e.preventDefault(); startHold(); } });
-  ["pointerup", "pointerleave", "pointercancel"].forEach((n) =>
-    $("callBtn").addEventListener(n, () => { if (!live()) stopHold(); }));
-  $("callBtn").addEventListener("keydown", (e) => {
-    if (!live() && (e.key === " " || e.key === "Enter") && !holding) { e.preventDefault(); startHold(); }
-  });
-  $("callBtn").addEventListener("keyup", (e) => {
-    if (!live() && (e.key === " " || e.key === "Enter")) { e.preventDefault(); stopHold(); }
   });
 
   function level() {
