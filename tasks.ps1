@@ -90,16 +90,25 @@ switch ($Task) {
   "start" {
     # Fresh clone to running app in one command. No .env needed: without a
     # GEMINI_API_KEY the agent runs offline with the scripted voice.
+    # pip and Python write notices to stderr; judge native steps by exit code.
+    $ErrorActionPreference = "Continue"
     if (-not (Test-Path $Py)) {
       "Creating .venv and installing requirements (once)..."
       python -m venv .venv
-      & $Py -m pip install -q -r requirements.txt
+      if ($LASTEXITCODE -ne 0) { throw "python -m venv failed; install Python 3.10+ and retry" }
+    }
+    & $Py -c "import fastapi, uvicorn, pypdfium2" 2>$null
+    if ($LASTEXITCODE -ne 0) {
+      "Installing requirements..."
+      & $Py -m pip install -q --disable-pip-version-check -r requirements.txt 2>&1 | Out-Host
       if ($LASTEXITCODE -ne 0) { throw "pip install failed" }
     }
     New-Item -ItemType Directory -Force -Path $Var | Out-Null
-    & $Py -m app.manuals fetch | Out-Null  # no-op when the committed PDFs verify
+    & $Py -m app.manuals fetch 2>&1 | Out-Null  # no-op when the committed PDFs verify
     Stop-Serve
-    & $Py -m app.demo_seed --db var/demo.db --if-missing | Out-Null
+    & $Py -m app.demo_seed --db var/demo.db --if-missing 2>&1 | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "demo_seed failed (exit $LASTEXITCODE)" }
+    $ErrorActionPreference = "Stop"
     Start-Serve "var/demo.db"
     if (-not (Wait-Health 60)) { throw "Server did not report healthy on /health within 60 s. See var\server.log" }
     $mode = if (Test-Path (Join-Path $PSScriptRoot ".env")) { "settings from .env" } else { "no .env: offline scripted voice" }
