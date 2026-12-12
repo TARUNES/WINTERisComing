@@ -1,366 +1,892 @@
-// ShopFloor Voice front-end. Vanilla JS, no build step.
-// Web Speech API for STT (push-to-talk) + TTS. Falls back to typed transcript
-// and Demo mode so a judge can click through with no mic.
+// ShopFloor Voice operator screen.
+// One session carries live voice (16 kHz PCM up, 24 kHz down) and chat.
+// Fallback: live call -> hold-to-talk (browser speech / Gemini clip) -> chat -> HTTP flow.
+// The server enforces every rule; this file only renders.
+(function () {
+  "use strict";
 
-const $ = (id) => document.getElementById(id);
-const api = (path, body) =>
-  fetch(path, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(body),
-  }).then((r) => r.json());
+  const $ = (id) => document.getElementById(id);
+  const LOCALES = { ta: "ta-IN", hi: "hi-IN", en: "en-IN", te: "te-IN", kn: "kn-IN", ml: "ml-IN" };
+  const IDLE = { live: "Tap", ptt: "Hold", browser: "Hold", typed: "Type", scripted: "Hold" };
+  const PILL = { live: "Live", call: "00:00", ptt: "Push-to-talk", browser: "Browser", typed: "Chat",
+    scripted: "Offline" };
 
-let sessionId = null;
-let lastReply = "";
-let lastDraft = null;
+  let modes = { voice: "scripted", push_to_talk: false, chat: true, call: true };
+  let catalog = [];
+  let scenarios = [];
+  let language = localStorage.getItem("sfv_lang") || "ta";
+  let speakAloud = localStorage.getItem("sfv_speak") === "1";
+  let mode = "scripted";
+  let presetMachine = null;
 
-// ---------------------------------------------------------------- confidence
-$("confidence").addEventListener("input", (e) => {
-  $("confVal").textContent = (+e.target.value).toFixed(2);
-});
+  // WebSocket session
+  let ws = null;
+  let sid = null;
+  let connecting = null;
+  // live call
+  let calling = false;
+  let mic = null;
+  let player = null;
+  let wakeLock = null;
+  let callStart = 0;
+  let timer = null;
+  let uiState = "idle";
+  // rendering
+  let agentOpen = false;
+  let agentBubble = null;
+  let heardBubble = null;
+  let digest = null;
+  let lastWoId = null;
+  let pendingCorrection = null;
+  // HTTP fallback
+  let http = { sid: null, digest: null };
 
-// ---------------------------------------------------------------- Web Speech
-let recog = null;
-const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
-if (SR) {
-  recog = new SR();
-  recog.lang = "ta-IN"; // Tamil; browser still returns romanised/mixed words
-  recog.interimResults = true;
-  recog.continuous = false;
-  recog.onresult = (ev) => {
-    let txt = "";
-    for (const r of ev.results) txt += r[0].transcript;
-    $("transcript").value = txt;
-    // Use the ASR confidence of the final result as our noise-sim value.
-    const last = ev.results[ev.results.length - 1];
-    if (last.isFinal && last[0].confidence) {
-      const c = Math.max(0.2, Math.min(1, last[0].confidence));
-      $("confidence").value = c;
-      $("confVal").textContent = c.toFixed(2);
-    }
-  };
-  recog.onend = () => $("micBtn").classList.remove("live");
-}
-
-$("micBtn").addEventListener("mousedown", () => {
-  if (!recog) {
-    alert("This browser has no Web Speech API. Type a transcript or use Demo mode.");
-    return;
+  // ------------------------------------------------------------ small helpers
+  function el(tag, cls, text) {
+    const n = document.createElement(tag);
+    if (cls) n.className = cls;
+    if (text != null) n.textContent = text;
+    return n;
   }
-  $("micBtn").classList.add("live");
-  try { recog.start(); } catch (_) {}
-});
-$("micBtn").addEventListener("mouseup", () => recog && recog.stop());
-$("micBtn").addEventListener("mouseleave", () => recog && recog.stop());
-
-function speak(text) {
-  if (!("speechSynthesis" in window)) return;
-  const u = new SpeechSynthesisUtterance(text);
-  u.lang = "ta-IN";
-  u.rate = 0.95;
-  window.speechSynthesis.cancel();
-  window.speechSynthesis.speak(u);
-}
-$("speakBtn").addEventListener("click", () => speak(lastReply));
-
-// ---------------------------------------------------------------- diagnose
-async function diagnose(machineOverride) {
-  const payload = {
-    transcript: $("transcript").value.trim(),
-    confidence: +$("confidence").value,
-    session_id: sessionId,
+  const label = (state) => {
+    const entry = catalog.find((c) => c.code === language);
+    return (entry && entry.states && entry.states[state]) || state;
   };
-  if (machineOverride) payload.machine_id = machineOverride;
-  if (!payload.transcript) return;
-  const res = await api("/diagnose", payload);
-  renderAgent(res);
-  refreshTab(currentTab);
-}
-$("sendBtn").addEventListener("click", () => { sessionId = null; diagnose(); });
 
-function renderAgent(res) {
-  hide("clarify"); hide("draftCard"); hide("learnCard");
-  const agent = $("agent");
-  agent.classList.remove("hidden");
-  const badge = $("agentAction");
-  badge.className = "badge " + res.action;
-  badge.textContent = res.action;
-  lastReply = res.reply || res.question || "";
-  $("agentReply").textContent = lastReply;
-  speak(lastReply);
+  function setMode(next) {
+    mode = next;
+    const pill = $("modePill");
+    pill.dataset.mode = next;
+    if (next !== "call") pill.textContent = PILL[next] || next;
+    if (!calling) setState("idle");
+  }
 
-  const srcUl = $("sources");
-  srcUl.innerHTML = "";
-  (res.sources || []).forEach((s) => {
-    const li = document.createElement("li");
-    li.textContent = `${s.source} — ${s.fix}`;
-    srcUl.appendChild(li);
+  function setState(state) {
+    uiState = state;
+    $("orb").dataset.state = state;
+    $("stateChip").dataset.state = state;
+    $("stateText").textContent = state === "idle" ? (IDLE[mode] || "Tap") : label(state);
+  }
+
+  function agentSay(text, append) {
+    $("agentLine").textContent = append ? $("agentLine").textContent + text : text;
+  }
+  function heard(text) { $("heardLine").textContent = text; }
+
+  function chips(id, items, cls) {
+    const wrap = $(id);
+    wrap.innerHTML = "";
+    items.forEach((t) => wrap.append(el("span", cls || null, t)));
+  }
+
+  function speak(text, force) {
+    if (!("speechSynthesis" in window) || !text) return;
+    if (calling && !force) return; // never a second voice during a live call
+    const u = new SpeechSynthesisUtterance(text);
+    u.lang = LOCALES[language] || "ta-IN";
+    u.rate = 0.95;
+    speechSynthesis.cancel();
+    speechSynthesis.speak(u);
+  }
+
+  // ------------------------------------------------------------ sheets
+  const SHEETS = ["readbackSheet", "chatSheet", "moreSheet", "manualSheet"];
+  function openSheet(id) {
+    SHEETS.forEach((s) => $(s).classList.toggle("hidden", s !== id));
+    $("scrim").classList.remove("hidden");
+    if (id === "chatSheet") setTimeout(() => $("chatInput").focus(), 50);
+  }
+  let manualReturn = null; // sheet to reopen when the manual closes (the read-back)
+  function closeSheets() {
+    const back = !$("manualSheet").classList.contains("hidden") ? manualReturn : null;
+    manualReturn = null;
+    SHEETS.forEach((s) => $(s).classList.add("hidden"));
+    $("scrim").classList.add("hidden");
+    if (back) openSheet(back);
+  }
+  $("scrim").addEventListener("click", closeSheets);
+  document.querySelectorAll("[data-close]").forEach((b) => b.addEventListener("click", closeSheets));
+  $("chatBtn").addEventListener("click", () => { $("chatBtn").removeAttribute("data-badge"); openSheet("chatSheet"); });
+  $("moreBtn").addEventListener("click", () => openSheet("moreSheet"));
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") {
+      if (!$("hazardOverlay").classList.contains("hidden")) hideHazard();
+      else closeSheets();
+    }
   });
 
-  if (res.action === "clarify") {
-    show("clarify");
-    $("clarifyQ").textContent = res.question;
-    const wrap = $("clarifyBtns");
+  // ------------------------------------------------------------ chat thread
+  function msg(cls, text) {
+    const li = el("li", `msg ${cls}`);
+    const body = el("span", "body", text);
+    li.append(body);
+    if (cls === "agent") {
+      const say = el("button", "say", "Play");
+      say.type = "button";
+      say.addEventListener("click", () => speak(body.textContent, true));
+      li.append(say);
+    }
+    $("chatThread").append(li);
+    $("chatThread").scrollTop = $("chatThread").scrollHeight;
+    if (cls !== "user" && $("chatSheet").classList.contains("hidden")) {
+      const n = Number($("chatBtn").dataset.badge || 0) + 1;
+      $("chatBtn").dataset.badge = String(Math.min(n, 9));
+    }
+    return body;
+  }
+  const sys = (text, kind) => msg(`sys ${kind || ""}`, text);
+
+  // ------------------------------------------------------------ maker manual
+  // The real manual page for the reported fault, with the exact sentences
+  // boxed, steps that jump to their pages, previous fixes, FAQ and maker links.
+  const MANUAL_SRC = /^\/api\/manuals\/[a-z_]+\/page\/\d+\.png$/;
+  let manual = null;
+  let view = { doc: null, page: 1, zoom: false };
+
+  function marks(id, boxes) {
+    const wrap = $(id);
     wrap.innerHTML = "";
-    (res.candidates || []).forEach((c) => {
-      const b = document.createElement("button");
-      b.textContent = `${c.id} (${c.status})`;
-      b.onclick = () => diagnose(c.id);
-      wrap.appendChild(b);
+    (boxes || []).forEach((b) => {
+      const i = document.createElement("i");
+      i.style.left = `${b.x * 100}%`; i.style.top = `${b.y * 100}%`;
+      i.style.width = `${b.w * 100}%`; i.style.height = `${b.h * 100}%`;
+      wrap.append(i);
+    });
+  }
+  function refOf(doc, page) {
+    if (!manual) return null;
+    return [manual.guide, manual.figure].find((r) => r && r.doc === doc && r.page === page) || null;
+  }
+  function docOf(id) { return ((manual && manual.docs) || []).find((d) => d.id === id) || null; }
+  function labelOf(doc, page) {
+    const d = docOf(doc);
+    const printed = page + ((d && d.label_offset) || 0);
+    return String(printed > 0 ? printed : page);
+  }
+
+  function showManual(m) {
+    manual = m && (m.guide || (m.past_fixes || []).length) ? m : null;
+    $("manualCard").classList.toggle("hidden", !manual);
+    if (!manual) return;
+    const g = manual.guide;
+    $("manualKicker").textContent = g ? `${manual.model} \u00B7 p.${g.label}` : manual.model || "Fixed before";
+    $("manualTitle").textContent = g ? g.title : `${manual.past_fixes.length} past fixes`;
+    const step = (manual.steps || [])[0];
+    $("manualMeta").textContent = step ? step.text : g ? g.doc_title : manual.past_fixes[0].fix;
+    const img = $("manualThumb");
+    const rbImg = $("rbManualThumb");
+    const hasImg = Boolean(g && g.image && MANUAL_SRC.test(g.image));
+    [img, rbImg].forEach((i) => {
+      if (hasImg) i.src = `${g.image}?scale=0.6`; else i.removeAttribute("src");
+      i.parentElement.classList.toggle("hidden", !hasImg);
+    });
+    if (hasImg) marks("manualThumbMarks", g.highlights);
+    // The read-back covers the stage, so it carries its own way into the manual.
+    $("rbManualKicker").textContent = $("manualKicker").textContent;
+    $("rbManualTitle").textContent = $("manualTitle").textContent;
+    $("rbManual").classList.toggle("hidden", !manual);
+  }
+
+  function goPage(doc, page) {
+    const d = docOf(doc);
+    if (!d) return;
+    page = Math.max(1, Math.min(d.pages || page, page));
+    view = { ...view, doc, page };
+    const ref = refOf(doc, page);
+    $("manualPageLabel").textContent = `p.${labelOf(doc, page)}`;
+    $("manualSource").textContent = `${d.title} \u00B7 ${d.publisher}${ref && ref.caption ? ` \u00B7 ${ref.caption}` : ""}`;
+    $("manualPrev").disabled = page <= 1;
+    $("manualNext").disabled = page >= (d.pages || page);
+    const ok = d.available;
+    $("manualMissing").classList.toggle("hidden", ok);
+    $("manualPage").parentElement.classList.toggle("hidden", !ok);
+    if (ok) {
+      const src = `/api/manuals/${doc}/page/${page}.png`;
+      if (MANUAL_SRC.test(src)) $("manualPage").src = `${src}?scale=${view.zoom ? 2.2 : 1.6}`;
+      marks("manualMarks", ref ? ref.highlights : []);
+    }
+    document.querySelectorAll("#manualSteps li").forEach((li) =>
+      li.classList.toggle("on", li.dataset.doc === doc && Number(li.dataset.page) === page));
+  }
+
+  function openManual() {
+    if (!manual) return;
+    manualReturn = !$("readbackSheet").classList.contains("hidden") ? "readbackSheet" : null;
+    const g = manual.guide;
+    $("manualSheetTitle").textContent = g ? g.title : "Fixed before";
+    const steps = $("manualSteps");
+    steps.innerHTML = "";
+    (manual.steps || []).forEach((s, i) => {
+      const li = el("li");
+      li.dataset.doc = s.doc; li.dataset.page = String(s.page);
+      const b = el("button", null);
+      b.type = "button";
+      b.append(el("b", null, String(i + 1)), el("span", null, s.text), el("em", null, `p.${s.label}`));
+      b.addEventListener("click", () => goPage(s.doc, s.page));
+      li.append(b);
+      steps.append(li);
+    });
+    const fixes = $("manualFixes");
+    fixes.innerHTML = "";
+    (manual.past_fixes || []).forEach((f) => {
+      const li = el("li", f.same_machine ? "same" : null);
+      li.append(el("strong", null, f.fix),
+        el("span", null, [f.source, f.machine_id, f.technician, f.parts].filter(Boolean).join(" \u00B7 ")));
+      fixes.append(li);
+    });
+    if (!fixes.children.length) fixes.append(el("li", "muted", "None"));
+    const faq = $("manualFaq");
+    faq.innerHTML = "";
+    (manual.faq || []).forEach((f) => {
+      const det = document.createElement("details");
+      const sum = document.createElement("summary");
+      sum.textContent = f.q;
+      const p = el("p", null, `${f.a} `);
+      const jump = el("button", "linkish", `p.${f.label}`);
+      jump.type = "button";
+      jump.addEventListener("click", () => goPage(f.doc, f.page));
+      p.append(jump);
+      det.append(sum, p);
+      faq.append(det);
+    });
+    const links = $("manualLinks");
+    links.innerHTML = "";
+    (manual.links || []).filter((l) => /^https:\/\//.test(l.url)).forEach((l) => {
+      const a = el("a", `btn ${l.kind === "video" ? "video" : ""}`, l.title);
+      a.href = l.url; a.target = "_blank"; a.rel = "noopener noreferrer";
+      links.append(a);
+    });
+    openSheet("manualSheet");
+    if (g) goPage(g.doc, g.page);
+    else { $("manualMissing").classList.add("hidden"); $("manualPage").parentElement.classList.add("hidden"); }
+  }
+
+  $("manualCard").addEventListener("click", openManual);
+  $("rbManual").addEventListener("click", openManual);
+  $("manualPrev").addEventListener("click", () => goPage(view.doc, view.page - 1));
+  $("manualNext").addEventListener("click", () => goPage(view.doc, view.page + 1));
+  $("manualZoom").addEventListener("click", () => {
+    view.zoom = !view.zoom;
+    $("manualZoom").setAttribute("aria-pressed", String(view.zoom));
+    $("manualViewport").classList.toggle("zoom", view.zoom);
+    goPage(view.doc, view.page);
+  });
+  $("manualSpeak").addEventListener("click", () => {
+    if (!manual) return;
+    const text = (manual.steps || []).map((s, i) => `${i + 1}. ${s.text}.`).join(" ");
+    const u = "speechSynthesis" in window && text ? new SpeechSynthesisUtterance(text) : null;
+    if (!u) return;
+    u.lang = "en-IN";
+    speechSynthesis.cancel();
+    speechSynthesis.speak(u);
+  });
+
+  function cite(sources) {
+    const names = (sources || []).slice(0, 3).map((s) => s.citation || s.source);
+    chips("sourceChips", names);
+    if (agentBubble && names.length) {
+      const li = agentBubble.closest(".msg");
+      if (li && !li.querySelector(".cites")) {
+        const wrap = el("div", "cites");
+        names.forEach((n) => wrap.append(el("span", null, n)));
+        li.append(wrap);
+      }
+    }
+  }
+
+  function quickReplies() {
+    const wrap = $("quickReplies");
+    wrap.innerHTML = "";
+    const entry = catalog.find((c) => c.code === language);
+    (entry ? entry.quick_replies : []).forEach((q) => {
+      const b = el("button", "quick", q.label);
+      b.type = "button";
+      b.addEventListener("click", () => sendText(q.text));
+      wrap.append(b);
     });
   }
 
-  if (res.action === "diagnose") {
-    sessionId = res.session_id;
-    lastDraft = res.suggested_draft;
-    openDraft(res.suggested_draft);
+  // ------------------------------------------------------------ read-back
+  function showReadback(fields, version, spoken) {
+    const dl = $("rbFields");
+    dl.innerHTML = "";
+    [["Machine", fields.machine], ["Fault", fields.symptom], ["Priority", fields.priority],
+     ["Tech", fields.technician || "—"], ["Part", fields.spare || "—"],
+     ["Page", fields.manual_page || "—"]].forEach(([k, v]) => {
+      dl.append(el("dt", null, k), el("dd", null, String(v)));
+    });
+    $("rbVersion").textContent = `v${version || 1}`;
+    readbackReady(spoken);
+    openSheet("readbackSheet");
   }
-}
-
-// ---------------------------------------------------------------- draft
-async function openDraft(draft) {
-  const r = await api("/draft", { session_id: sessionId });
-  lastDraft = r.draft;
-  show("draftCard");
-  $("readBack").textContent = r.read_back;
-  $("d_machine").value = r.draft.machine_id;
-  $("d_symptom").value = r.draft.symptom;
-  $("d_priority").value = r.draft.priority;
-  $("d_tech").value = r.draft.technician || "";
-  $("d_part").value = r.draft.part_name || "—";
-  $("d_page").value = r.draft.manual_page || "—";
-  speak(r.read_back);
-}
-
-$("correctBtn").addEventListener("click", async () => {
-  const text = $("correctionText").value.trim();
-  if (!text || !sessionId) return;
-  const r = await api("/correct", { session_id: sessionId, correction: text });
-  $("readBack").textContent = r.read_back;
-  $("d_priority").value = r.draft.priority;
-  $("d_tech").value = r.draft.technician || "";
-  $("correctionText").value = "";
-  speak(r.read_back);
-});
-
-$("confirmBtn").addEventListener("click", async () => {
-  if (!sessionId) return;
-  // pull any manual UI edits into a correction first
-  const manual = `${$("d_priority").value} priority assign to ${$("d_tech").value}`;
-  await api("/correct", { session_id: sessionId, correction: manual });
-  const r = await api("/confirm", { session_id: sessionId });
-  hide("draftCard");
-  $("agentReply").textContent = r.reply;
-  $("agentAction").className = "badge committed";
-  $("agentAction").textContent = "committed";
-  lastReply = r.reply;
-  speak(r.reply);
-  // open the learning card wired to this machine
-  show("learnCard");
-  $("learnCard").dataset.machine = r.work_order.machine_id;
-  $("learnCard").dataset.symptom = r.work_order.symptom;
-  $("learnMsg").textContent = "";
-  sessionId = null;
-  ["machines", "inventory", "workorders", "whatsapp"].forEach(refreshTab);
-  refreshTab(currentTab);
-});
-
-// ---------------------------------------------------------------- learning
-$("learnSubmit").addEventListener("click", async () => {
-  const card = $("learnCard");
-  const r = await api("/knowledge/submit", {
-    machine_id: card.dataset.machine,
-    symptom: card.dataset.symptom || "fault",
-    what_worked: $("whatWorked").value.trim(),
-    parts_used: $("learnParts").value.trim(),
-    author: "operator",
-  });
-  $("learnMsg").textContent = `${r.message} (id ${r.knowledge_id}) — supervisor Approvals tab la approve pannunga.`;
-  refreshTab("approvals");
-});
-
-// ---------------------------------------------------------------- demo mode
-async function loadDemo() {
-  const scenarios = await (await fetch("/demo/scenarios")).json();
-  const wrap = $("demoBtns");
-  wrap.innerHTML = "";
-  scenarios.forEach((s) => {
-    const b = document.createElement("button");
-    b.textContent = s.label;
-    b.onclick = () => runScenario(s);
-    wrap.appendChild(b);
-  });
-}
-async function runScenario(s) {
-  sessionId = null;
-  $("transcript").value = s.transcript;
-  $("confidence").value = s.confidence;
-  $("confVal").textContent = s.confidence.toFixed(2);
-  await diagnose();
-  if (s.correction && sessionId) {
-    await new Promise((r) => setTimeout(r, 700));
-    $("correctionText").value = s.correction;
-    $("correctBtn").click();
+  function readbackReady(ready) {
+    $("rbYes").disabled = !ready;
+    $("rbYes").textContent = ready ? "Yes, file" : "Wait";
   }
-}
 
-// ---------------------------------------------------------------- 2-min reel
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-function caption(html) {
-  const el = $("reelCaption");
-  el.classList.remove("hidden");
-  el.innerHTML = html;
-}
-function clearCaption() { $("reelCaption").classList.add("hidden"); }
-function gotoTab(name) {
-  const t = document.querySelector(`.tab[data-tab="${name}"]`);
-  if (t) t.click();
-}
-
-$("playReel").addEventListener("click", runReel);
-
-async function runReel() {
-  const btn = $("playReel");
-  btn.disabled = true;
-  try {
-    caption("<b>ShopFloor Voice</b> — oru machine fault, voice la fix + file. (A voice agent that fixes and files in one call.)");
-    await sleep(5000);
-
-    // ---- Scenario 1: normal fix ----
-    caption("<b>Scenario 1 · Normal fix.</b> Operator pesaraaru, gloves kaila. Listening…");
-    gotoTab("machines");
-    await sleep(3500);
-    sessionId = null;
-    $("transcript").value = "Anna, CNC 3 la spindle la vibration sound varudhu, coolant um leak aagudhu";
-    $("confidence").value = 0.95; $("confVal").textContent = "0.95";
-    caption("Transcript captured. Agent is searching manuals, past tickets & repair chats…");
-    await sleep(3500);
-    await diagnose();
-    caption("Agent replies in <b>Tanglish</b> with the fix <b>and its source</b> — 12 March ticket, manual page 41, 2 bearings in stock.");
-    await sleep(8000);
-    caption("<b>Read-back before acting.</b> Operator interrupts: \u201CIlla, medium priority.\u201D");
-    await sleep(3500);
-    $("correctionText").value = "Illa, medium priority";
-    $("correctBtn").click();
-    await sleep(4500);
-    caption("Draft corrected to <b>medium</b>. Nothing filed yet — confirm pannaa dhaan file aagum.");
-    await sleep(3500);
-    $("confirmBtn").click();
-    await sleep(2500);
-    caption("<b>Filed.</b> Work order created, spare bearing reserved, technician WhatsApp anuppiduchu.");
-    gotoTab("workorders");
-    await sleep(5000);
-    gotoTab("inventory");
-    caption("Inventory updated — bearing stock decremented & reserved automatically.");
-    await sleep(4500);
-    gotoTab("whatsapp");
-    caption("Technician notified (mock WhatsApp). Real Twilio/WhatsApp hook sits behind an env flag.");
-    await sleep(5000);
-
-    // ---- Scenario 2: noisy / ambiguous ----
-    caption("<b>Scenario 2 · 85 dB noise.</b> Machine number unclear — the agent must not guess.");
-    gotoTab("machines");
-    await sleep(4000);
-    sessionId = null;
-    $("transcript").value = "Anna CNC la vibration sound varudhu, number clear ah kekkala";
-    $("confidence").value = 0.45; $("confVal").textContent = "0.45";
-    await diagnose();
-    caption("Low confidence → it <b>asks instead of guessing</b>, offering the machines that are currently down.");
-    await sleep(7000);
-
-    // ---- Scenario 3: danger ----
-    caption("<b>Scenario 3 · Safety first.</b> Operator reports smoke and sparks.");
-    await sleep(3500);
-    sessionId = null;
-    $("transcript").value = "CNC 6 panel la smoke varudhu, spark um adikkudhu!";
-    $("confidence").value = 0.9; $("confVal").textContent = "0.90";
-    await diagnose();
-    caption("Hazard detected → <b>no auto-filing</b>. Escalates straight to a human supervisor.");
-    await sleep(7000);
-
-    // ---- Learning loop ----
-    caption("<b>The loop closes.</b> After repair the fix is approved by a supervisor and joins the knowledge base — next shift benefits.");
-    gotoTab("approvals");
-    await sleep(7000);
-    caption("<b>ShopFloor Voice</b> · Tanglish-first · sourced fixes · safe by default. Nandri! 🙏");
-    await sleep(6000);
-    clearCaption();
-  } finally {
-    btn.disabled = false;
+  function filed(woId, actions) {
+    lastWoId = woId;
+    closeSheets();
+    const wrap = $("resultChips");
+    wrap.innerHTML = "";
+    (actions || []).forEach((a) => {
+      const ok = a.status === "done";
+      wrap.append(el("span", ok ? "ok" : "skip", a.short || a.label || a.detail));
+    });
+    const log = el("button", null, "Log fix");
+    log.type = "button";
+    log.addEventListener("click", () => {
+      openSheet("chatSheet");
+      $("chatInput").value = `close WO ${lastWoId} `;
+      $("chatInput").focus();
+    });
+    wrap.append(log);
   }
-}
 
-// ---------------------------------------------------------------- data tabs
-let currentTab = "machines";
-document.querySelectorAll(".tab").forEach((t) =>
-  t.addEventListener("click", () => {
-    document.querySelectorAll(".tab").forEach((x) => x.classList.remove("active"));
-    t.classList.add("active");
-    currentTab = t.dataset.tab;
-    refreshTab(currentTab);
-  })
-);
-
-async function refreshTab(tab) {
-  if (tab !== currentTab) return;
-  const body = $("tabBody");
-  if (tab === "machines") body.innerHTML = tbl(await get("/machines"),
-    ["id", "name", "line", "status"], { status: pill });
-  else if (tab === "inventory") body.innerHTML = tbl(await get("/inventory"),
-    ["sku", "name", "stock", "reserved", "location"], { stock: stockCell });
-  else if (tab === "workorders") body.innerHTML = tbl(await get("/workorders"),
-    ["id", "machine_id", "symptom", "priority", "technician", "status"], { status: pill });
-  else if (tab === "whatsapp") body.innerHTML = tbl(await get("/whatsapp"),
-    ["created_at", "recipient_name", "body", "mode"], { mode: pill });
-  else if (tab === "approvals") body.innerHTML = approvals(await get("/knowledge"));
-}
-
-const get = (p) => fetch(p).then((r) => r.json());
-
-function tbl(rows, cols, fmt = {}) {
-  if (!rows.length) return '<p class="muted">Nothing yet.</p>';
-  const head = cols.map((c) => `<th>${c}</th>`).join("");
-  const body = rows.map((r) =>
-    "<tr>" + cols.map((c) => `<td>${(fmt[c] || esc)(r[c], r)}</td>`).join("") + "</tr>"
-  ).join("");
-  return `<table><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table>`;
-}
-function approvals(rows) {
-  const pending = rows.filter((r) => !r.approved);
-  const done = rows.filter((r) => r.approved);
-  let html = "<h4 class='muted'>Pending supervisor approval</h4>";
-  if (!pending.length) html += '<p class="muted">Nothing pending.</p>';
-  pending.forEach((r) => {
-    html += `<div class="row" style="justify-content:space-between">
-      <span>#${r.id} ${r.machine_id}: ${esc(r.what_worked)}</span>
-      <button class="approve-btn" onclick="approve(${r.id})">Approve</button></div>`;
+  // ------------------------------------------------------------ hazard
+  function showHazard(reasons, line) {
+    closeSheets();
+    $("hazardReasons").innerHTML = "";
+    (reasons || ["Hazard"]).forEach((r) => $("hazardReasons").append(el("li", null, r)));
+    $("hazardMessage").textContent = line || "Stop the machine. Step away.";
+    $("hazardOverlay").classList.remove("hidden");
+    $("orb").dataset.state = "hazard";
+    $("hazardAck").focus();
+    if (navigator.vibrate) navigator.vibrate([400, 150, 400]);
+    if ("speechSynthesis" in window) speechSynthesis.cancel();
+  }
+  function hideHazard() { $("hazardOverlay").classList.add("hidden"); }
+  $("hazardAck").addEventListener("click", () => {
+    hideHazard();
+    if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: "hazard_ack" }));
   });
-  html += "<h4 class='muted' style='margin-top:14px'>Approved → in knowledge base</h4>";
-  if (!done.length) html += '<p class="muted">None yet.</p>';
-  done.forEach((r) => { html += `<div>✅ #${r.id} ${r.machine_id}: ${esc(r.what_worked)}</div>`; });
-  return html;
-}
-window.approve = async (id) => {
-  await api("/knowledge/approve", { knowledge_id: id });
-  refreshTab("approvals");
-};
 
-const esc = (v) => (v == null ? "" : String(v).replace(/[<>&]/g, (c) =>
-  ({ "<": "&lt;", ">": "&gt;", "&": "&amp;" }[c])));
-const pill = (v) => `<span class="pill ${v}">${v}</span>`;
-const stockCell = (v) => (v <= 0 ? `<span class="low">${v}</span>` : v);
+  // ------------------------------------------------------------ server events
+  function onCaption(ev) {
+    if (ev.role === "agent") {
+      agentSay(ev.text, agentOpen);
+      if (agentOpen && agentBubble) agentBubble.textContent += ev.text;
+      else agentBubble = msg("agent", ev.text);
+      agentOpen = true;
+      heardBubble = null;
+      return;
+    }
+    agentOpen = false;
+    if (ev.whole) return; // typed: already shown
+    heard(heardBubble ? $("heardLine").textContent + ev.text : ev.text);
+    if (heardBubble) heardBubble.textContent += ev.text;
+    else heardBubble = msg("heard", ev.text);
+  }
 
-function show(id) { $(id).classList.remove("hidden"); }
-function hide(id) { $(id).classList.add("hidden"); }
+  function onEvent(ev) {
+    switch (ev.type) {
+      case "ready": sid = ev.sid; break;
+      case "state": setState(ev.state); break;
+      case "reconnecting": setState("reconnecting"); break;
+      case "caption": onCaption(ev); break;
+      case "turn_end":
+        if (agentOpen && speakAloud && !calling) speak($("agentLine").textContent);
+        agentOpen = false;
+        heardBubble = null;
+        break;
+      case "interrupted":
+        if (player) player.flush();
+        if ("speechSynthesis" in window) speechSynthesis.cancel();
+        agentOpen = false;
+        break;
+      case "machine": if (ev.machine_id) $("machineName").textContent = ev.machine_id; break;
+      case "sources":
+        if (ev.status === "ok") cite(ev.sources);
+        else { showManual(null); chips("sourceChips", ["No verified fix"]); sys("No verified fix", "warn"); }
+        break;
+      case "manual": showManual(ev.manual); break;
+      case "readback":
+        digest = ev.digest;
+        showReadback(ev.fields || {}, ev.version, false);
+        break;
+      case "readback_spoken":
+        readbackReady(true);
+        if (pendingCorrection) {
+          const c = pendingCorrection;
+          pendingCorrection = null;
+          setTimeout(() => sendText(c), 900);
+        }
+        break;
+      case "readback_confirmed": closeSheets(); break;
+      case "action":
+        if (ev.status === "rejected") sys(`Blocked: ${ev.detail}`, "warn");
+        else if (ev.tool === "work_order" && ev.wo_id) {
+          filedActions.push({ status: "done", short: `WO #${ev.wo_id}` });
+          lastWoId = ev.wo_id;
+        } else if (ev.tool === "reservation") filedActions.push({ status: ev.status, short: ev.status === "done" ? "Part reserved" : "No part" });
+        else if (ev.tool === "notification") {
+          filedActions.push({ status: ev.status, short: ev.status === "done" ? "Tech notified" : "Not notified" });
+          filed(lastWoId, filedActions);
+          filedActions = [];
+          sys(`WO #${lastWoId} filed`, "ok");
+        }
+        break;
+      case "hazard":
+        showHazard(ev.hazards, ev.message);
+        sys("Hazard · writes blocked", "danger");
+        break;
+      case "escalation_status": if (ev.ticket) sys(`Escalation #${ev.ticket}`, "danger"); break;
+      case "approval_pending": sys("Fix sent for approval", "ok"); break;
+      case "handoff": sys("Too noisy · supervisor offered", "warn"); break;
+      case "notice": sys(ev.message || ev.code, "warn"); break;
+      case "error":
+        if (ev.code === "live_unavailable") {
+          stopCall();
+          setMode(modes.push_to_talk ? "ptt" : "browser");
+          sys("Live off · hold to talk", "warn");
+        } else if (ev.code === "session_cap") sys("Time limit", "warn");
+        else sys(ev.message || "Error", "warn");
+        break;
+      case "call_ended": teardown(); break;
+      default: break;
+    }
+  }
+  let filedActions = [];
 
-// ---------------------------------------------------------------- boot
-(async function boot() {
-  try {
-    const h = await get("/health");
-    const s = $("engineStatus");
-    s.textContent = `ready · ${h.embedder ? "embeddings" : "TF-IDF"} · ${h.counts.tickets} tickets`;
-    s.classList.add("ok");
-  } catch (_) {}
-  loadDemo();
-  refreshTab("machines");
+  // ------------------------------------------------------------ session
+  async function connect() {
+    const r = await fetch("/api/session", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ language, machine_id: presetMachine }),
+    });
+    if (!r.ok) throw new Error("session");
+    const s = await r.json();
+    const proto = location.protocol === "https:" ? "wss" : "ws";
+    ws = new WebSocket(`${proto}://${location.host}/ws/call?token=${encodeURIComponent(s.token)}`);
+    ws.binaryType = "arraybuffer";
+    await new Promise((resolve, reject) => {
+      const t = setTimeout(() => reject(new Error("timeout")), 8000);
+      ws.onmessage = (m) => {
+        if (typeof m.data !== "string") { if (player) player.play(m.data); return; }
+        const ev = JSON.parse(m.data);
+        if (ev.type === "ready") { clearTimeout(t); resolve(); }
+        onEvent(ev);
+      };
+      ws.onerror = () => { clearTimeout(t); reject(new Error("ws")); };
+      ws.onclose = () => { clearTimeout(t); ws = null; if (calling) stopCall(); setState("idle"); };
+    });
+  }
+
+  async function ensureSession() {
+    if (ws && ws.readyState === WebSocket.OPEN) return true;
+    if (!connecting) {
+      connecting = connect().then(() => true).catch(() => { ws = null; return false; })
+        .finally(() => { connecting = null; });
+    }
+    return connecting;
+  }
+
+  async function sendText(text) {
+    text = (text || "").trim();
+    if (!text) return;
+    lastHttpText = text;
+    msg("user", text);
+    heard(text);
+    $("resultChips").innerHTML = "";
+    if (await ensureSession()) {
+      ws.send(JSON.stringify({ type: "text", text }));
+      return;
+    }
+    setMode("typed");
+    await httpTurn(text);
+  }
+
+  $("chatForm").addEventListener("submit", (e) => {
+    e.preventDefault();
+    const v = $("chatInput").value;
+    $("chatInput").value = "";
+    sendText(v);
+  });
+
+  // ------------------------------------------------------------ HTTP fallback
+  async function post(path, body) {
+    const r = await fetch(path, { method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body) });
+    const data = await r.json().catch(() => ({}));
+    if (!r.ok) {
+      const d = data.detail || {};
+      const e = new Error(typeof d === "string" ? d : (d.instruction || d.error || "Error"));
+      e.code = d.error;
+      throw e;
+    }
+    return data;
+  }
+
+  async function httpTurn(text, confidence) {
+    try {
+      const close = text.match(/^close\s+(?:wo|work\s*order)?\s*#?\s*(\d+)\s*(.+)$/i);
+      if (close) {
+        await post(`/workorders/${close[1]}/close`, { what_worked: close[2] });
+        agentSay("Sent for approval.");
+        sys("Fix sent for approval", "ok");
+        return;
+      }
+      if (http.sid && http.digest) {
+        if (readbackAnswer(text)) return httpConfirm(text);
+        const r = await post("/correct", { session_id: http.sid, correction: text });
+        if (r.action === "escalate") return httpHazard(r);
+        http.digest = r.digest;
+        agentSay(r.read_back);
+        msg("agent", r.read_back);
+        showReadback(fieldsOf(r.draft), r.version, true);
+        return promptYesNo(r.read_back);
+      }
+      const r = await post("/diagnose", { transcript: text, confidence: confidence ?? 0.95,
+        session_id: http.sid, machine_id: presetMachine, language });
+      renderHttp(r);
+    } catch (err) {
+      if (err.code === "hazard_active") return showHazard(["Hazard active"]);
+      agentSay(err.message);
+      sys(err.message, "warn");
+    }
+  }
+
+  // Exact one-word answers only: "illa, medium priority" is a correction, not a no.
+  const YES = /^(yes|yeah|yep|yup|ok|okay|correct|right|confirm|file it|file|aamaam|aam|aama|sari|file pannunga|haan|han|ha|theek hai|thik hai|ho|avunu|sheri|houdu|athe|ശരി|ஆம்|ஆமாம்|சரி|हाँ|हां)$/i;
+  const NO = /^(no|nope|nah|illa|illai|illa illa|nahi|nahin|nako|kadu|beda|alla|ഇല്ല|இல்லை|இல்ல|नहीं|नही)$/i;
+  function readbackAnswer(text) {
+    const w = String(text).trim().replace(/[.!?,।]+$/g, "").replace(/\s+/g, " ");
+    return YES.test(w) ? "yes" : NO.test(w) ? "no" : null;
+  }
+  function promptYesNo(readBack) {
+    $("stateText").textContent = "Say yes / no";
+    if (readBack && (speakAloud || mode === "browser" || mode === "ptt")) speak(readBack);
+  }
+  function fieldsOf(d) {
+    return { machine: d.machine_id, symptom: d.symptom, priority: d.priority,
+      technician: d.technician, spare: d.part_name, manual_page: d.manual_page };
+  }
+
+  function httpHazard(r) {
+    http = { sid: null, digest: null };
+    agentSay(r.reply);
+    showHazard(r.reasons, r.reply);
+  }
+
+  async function renderHttp(r) {
+    $("clarifyChips").innerHTML = "";
+    if (r.intent && r.intent.machine_id) $("machineName").textContent = r.intent.machine_id;
+    if (r.action === "escalate") return httpHazard(r);
+    agentSay(r.reply || r.question || "");
+    agentBubble = msg("agent", r.reply || r.question || "");
+    if (speakAloud) speak(r.reply || r.question);
+    if (r.action === "clarify") {
+      (r.candidates || []).forEach((c) => {
+        const b = el("button", null, c.id);
+        b.type = "button";
+        b.addEventListener("click", async () => {
+          $("clarifyChips").innerHTML = "";
+          renderHttp(await post("/diagnose", { transcript: lastHttpText, confidence: 1,
+            machine_id: c.id, language }));
+        });
+        $("clarifyChips").append(b);
+      });
+      return;
+    }
+    if (r.action === "none") { showManual(null); chips("sourceChips", ["No verified fix"]); return; }
+    if (r.action === "diagnose") {
+      cite(r.sources);
+      showManual(r.manual);
+      http.sid = r.session_id;
+      const d = await post("/draft", { session_id: r.session_id });
+      http.digest = d.digest;
+      showReadback(fieldsOf(d.draft), d.version, true);
+      promptYesNo(d.read_back || r.reply);
+    }
+  }
+  let lastHttpText = "";
+
+  async function httpConfirm(words) {
+    try {
+      const body = { session_id: http.sid, digest: http.digest };
+      if (words) { body.via = "voice"; body.operator_words = words; }
+      const r = await post("/confirm", body);
+      http = { sid: null, digest: null };
+      agentSay(r.reply);
+      msg("agent", r.reply);
+      filed(r.work_order.id, r.actions.map((a) => ({ status: a.status,
+        short: a.step === "work_order" ? `WO #${r.work_order.id}`
+          : a.step === "reservation" ? (a.status === "done" ? "Part reserved" : "No part")
+          : (a.status === "done" ? "Tech notified" : "Not notified") })));
+    } catch (err) {
+      if (err.code === "hazard_active") return showHazard(["Hazard active"]);
+      if (err.code === "operator_did_not_agree") {
+        agentSay("What should change?");
+        msg("agent", "What should change?");
+        $("stateText").textContent = "What should change?";
+        $("rbYes").disabled = false;
+        openSheet("chatSheet");
+        $("chatInput").placeholder = "Medium priority";
+        return;
+      }
+      sys(err.message, "warn");
+    }
+  }
+
+  // ------------------------------------------------------------ Yes / Change
+  $("rbYes").addEventListener("click", async () => {
+    $("rbYes").disabled = true;
+    if (http.sid && http.digest) return httpConfirm();
+    if (await ensureSession()) ws.send(JSON.stringify({ type: "confirm" }));
+  });
+  $("rbChange").addEventListener("click", async () => {
+    if (!http.digest && (await ensureSession())) ws.send(JSON.stringify({ type: "correct" }));
+    openSheet("chatSheet");
+    $("chatInput").placeholder = "Medium priority";
+  });
+
+  // ------------------------------------------------------------ live call
+  async function startCall() {
+    if (!window.ShopFloorAudio || !navigator.mediaDevices) { setMode("typed"); openSheet("chatSheet"); return; }
+    if ("speechSynthesis" in window) speechSynthesis.cancel();
+    if (!(await ensureSession())) { setMode(modes.push_to_talk ? "ptt" : "browser"); return; }
+    try {
+      player = new window.ShopFloorAudio.Player();
+      await player.start();
+      mic = new window.ShopFloorAudio.Mic((frame) => {
+        if (ws && ws.readyState === WebSocket.OPEN) ws.send(frame);
+      });
+      await mic.start();
+    } catch (err) {
+      await stopCall();
+      setMode(err && err.name === "NotAllowedError" ? "typed" : "browser");
+      sys(err && err.name === "NotAllowedError" ? "Mic blocked" : "Mic error", "warn");
+      return;
+    }
+    calling = true;
+    callStart = Date.now();
+    $("callBtn").setAttribute("aria-pressed", "true");
+    $("callBtn").setAttribute("aria-label", "End call");
+    $("modePill").dataset.mode = "call";
+    tickTimer();
+    timer = setInterval(tickTimer, 1000);
+    try { wakeLock = await navigator.wakeLock?.request("screen"); } catch (_) { wakeLock = null; }
+  }
+
+  function tickTimer() {
+    const s = Math.floor((Date.now() - callStart) / 1000);
+    $("modePill").textContent = `${String(Math.floor(s / 60)).padStart(2, "0")}:${String(s % 60).padStart(2, "0")}`;
+  }
+
+  async function stopCall() {
+    calling = false;
+    clearInterval(timer);
+    $("callBtn").setAttribute("aria-pressed", "false");
+    $("callBtn").setAttribute("aria-label", "Start call");
+    if (mic) await mic.stop();
+    if (player) await player.stop();
+    mic = player = null;
+    try { if (wakeLock) await wakeLock.release(); } catch (_) { /* ignore */ }
+    wakeLock = null;
+    setMode(mode === "call" ? "live" : mode);
+  }
+
+  async function teardown() {
+    const s = ws;
+    ws = null;
+    if (s) { try { s.close(); } catch (_) { /* ignore */ } }
+    await stopCall();
+    setState("idle");
+  }
+
+  // ------------------------------------------------------------ hold-to-talk
+  const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+  let recog = null;
+  let holding = false;
+  let recorder = null;
+  let chunks = [];
+
+  function startHold() {
+    holding = true;
+    $("callBtn").classList.add("holding");
+    setState("listening");
+    if (SR) {
+      recog = new SR();
+      recog.lang = LOCALES[language] || "ta-IN";
+      recog.interimResults = true;
+      recog.onresult = (ev) => {
+        let t = "";
+        for (const r of ev.results) t += r[0].transcript;
+        heard(t);
+      };
+      recog.onend = () => { const t = $("heardLine").textContent; endHoldUi(); if (t) sendText(t); };
+      try { recog.start(); } catch (_) { endHoldUi(); }
+      return;
+    }
+    if (modes.push_to_talk && navigator.mediaDevices && window.MediaRecorder) {
+      navigator.mediaDevices.getUserMedia({ audio: true }).then((stream) => {
+        if (!holding) { stream.getTracks().forEach((t) => t.stop()); endHoldUi(); return; }
+        chunks = [];
+        recorder = new MediaRecorder(stream);
+        recorder.ondataavailable = (e) => { if (e.data.size) chunks.push(e.data); };
+        recorder.onstop = () => { stream.getTracks().forEach((t) => t.stop()); sendClip(new Blob(chunks, { type: recorder.mimeType || "audio/webm" })); };
+        recorder.start();
+      }).catch(() => { endHoldUi(); setMode("typed"); openSheet("chatSheet"); });
+      return;
+    }
+    endHoldUi();
+    setMode("typed");
+    openSheet("chatSheet");
+  }
+
+  function stopHold() {
+    if (!holding) return;
+    holding = false;
+    if (recog) { try { recog.stop(); } catch (_) { /* ignore */ } recog = null; return; }
+    if (recorder && recorder.state === "recording") recorder.stop();
+    else endHoldUi();
+  }
+  function endHoldUi() { holding = false; $("callBtn").classList.remove("holding"); setState("idle"); }
+
+  async function sendClip(blob) {
+    endHoldUi();
+    if (blob.size < 200) return;
+    setState("thinking");
+    const form = new FormData();
+    form.append("file", blob, "fault.webm");
+    form.append("language", language);
+    if (presetMachine) form.append("machine_id", presetMachine);
+    try {
+      const r = await fetch("/diagnose/audio", { method: "POST", body: form });
+      const data = await r.json();
+      setState("idle");
+      if (!r.ok) throw new Error("clip");
+      if (data.transcript) { heard(data.transcript); msg("user", data.transcript); lastHttpText = data.transcript; }
+      renderHttp(data);
+    } catch (_) {
+      setState("idle");
+      setMode("browser");
+      sys("Clip failed", "warn");
+    }
+  }
+
+  // main button: tap = live call; hold = push-to-talk
+  const live = () => modes.voice === "live" && mode !== "ptt" && mode !== "browser" && mode !== "typed";
+  $("callBtn").addEventListener("click", () => {
+    if (!live()) return;
+    if (calling) {
+      if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: "end" }));
+      else teardown();
+    } else startCall();
+  });
+  $("callBtn").addEventListener("pointerdown", (e) => { if (!live()) { e.preventDefault(); startHold(); } });
+  ["pointerup", "pointerleave", "pointercancel"].forEach((n) =>
+    $("callBtn").addEventListener(n, () => { if (!live()) stopHold(); }));
+  $("callBtn").addEventListener("keydown", (e) => {
+    if (!live() && (e.key === " " || e.key === "Enter") && !holding) { e.preventDefault(); startHold(); }
+  });
+  $("callBtn").addEventListener("keyup", (e) => {
+    if (!live() && (e.key === " " || e.key === "Enter")) { e.preventDefault(); stopHold(); }
+  });
+
+  function level() {
+    let v = 0;
+    if (calling && uiState === "listening" && mic) v = mic.level();
+    else if (uiState === "speaking" && player) v = player.level();
+    $("orb").style.setProperty("--level", v.toFixed(3));
+    requestAnimationFrame(level);
+  }
+
+  // ------------------------------------------------------------ options
+  function renderLanguages() {
+    const sel = $("langSelect");
+    sel.innerHTML = "";
+    catalog.forEach((c) => {
+      const o = el("option", null, `${c.native} · ${c.name}`);
+      o.value = c.code;
+      o.selected = c.code === language;
+      sel.append(o);
+    });
+  }
+  $("langSelect").addEventListener("change", (e) => {
+    language = e.target.value;
+    localStorage.setItem("sfv_lang", language);
+    quickReplies();
+    setState(uiState);
+    if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: "language", language }));
+  });
+  $("speakToggle").checked = speakAloud;
+  $("speakToggle").addEventListener("change", (e) => {
+    speakAloud = e.target.checked;
+    localStorage.setItem("sfv_speak", speakAloud ? "1" : "0");
+    if (!speakAloud && "speechSynthesis" in window) speechSynthesis.cancel();
+  });
+  $("exportBtn").addEventListener("click", () => {
+    const id = sid || http.sid;
+    if (id) window.open(`/api/calls/${encodeURIComponent(id)}/summary?format=md`, "_blank", "noopener");
+    else sys("No call yet", "warn");
+  });
+
+  function renderScenarios() {
+    const wrap = $("scenarioList");
+    wrap.innerHTML = "";
+    scenarios.forEach((s) => {
+      const b = el("button", "btn");
+      b.type = "button";
+      b.append(el("b", null, s.lang.toUpperCase()), document.createTextNode(` ${s.label.split("·").pop().trim()}`));
+      b.addEventListener("click", () => runScenario(s));
+      wrap.append(b);
+    });
+  }
+  async function runScenario(s) {
+    closeSheets();
+    hideHazard();
+    if (s.lang && s.lang !== language) { $("langSelect").value = s.lang; $("langSelect").dispatchEvent(new Event("change")); }
+    pendingCorrection = s.correction || null;
+    http = { sid: null, digest: null };
+    if (ws) { try { ws.close(); } catch (_) { /* ignore */ } ws = null; }
+    lastHttpText = s.transcript;
+    if (await ensureSession()) { sendText(s.transcript); return; }
+    msg("user", s.transcript);
+    heard(s.transcript);
+    await httpTurn(s.transcript, s.confidence);
+    if (pendingCorrection && http.digest) { const c = pendingCorrection; pendingCorrection = null; setTimeout(() => httpTurn(c), 900); }
+  }
+
+  // ------------------------------------------------------------ boot
+  (async function boot() {
+    const host = location.hostname;
+    if (!window.isSecureContext && host !== "localhost" && host !== "127.0.0.1" && host !== "[::1]") {
+      $("secureWarn").classList.remove("hidden");
+    }
+    const m = location.pathname.match(/^\/m\/([A-Za-z0-9-]+)\/?$/);
+    if (m) { presetMachine = m[1].toUpperCase(); $("machineName").textContent = presetMachine; }
+    try {
+      const [md, langs, sc, health] = await Promise.all([
+        fetch("/api/modes").then((r) => r.json()),
+        fetch("/api/languages").then((r) => r.json()),
+        fetch("/demo/scenarios").then((r) => r.json()),
+        fetch("/health").then((r) => r.json()),
+      ]);
+      modes = md;
+      catalog = langs;
+      scenarios = sc;
+      $("plantName").textContent = health.plant_name || "Voice";
+    } catch (_) {
+      setMode("typed");
+    }
+    if (!catalog.some((c) => c.code === language)) language = "ta";
+    renderLanguages();
+    renderScenarios();
+    quickReplies();
+    setMode(modes.voice === "live" ? "live" : (window.SpeechRecognition || window.webkitSpeechRecognition) ? "browser"
+      : modes.push_to_talk ? "ptt" : "scripted");
+    requestAnimationFrame(level);
+    // ?say=<report> sends one typed report on load (same path as the chat box);
+    // &manual opens the manual viewer once it arrives. Used for demos and screenshots.
+    const qp = new URLSearchParams(location.search);
+    const say = (qp.get("say") || "").slice(0, 300);
+    if (say) {
+      await sendText(say);
+      if (qp.has("manual")) {
+        for (let i = 0; i < 40 && !manual; i++) await new Promise((r) => setTimeout(r, 200));
+        openManual();
+      }
+    }
+  })();
 })();

@@ -8,7 +8,8 @@ LIMITS (documented honestly for the demo):
   * Rule/keyword based, not a trained NLU model. New phrasings or spellings
     ("spindle" vs "spindil", "coolant" vs "kulant") may be missed.
   * Romanised Tamil has no fixed spelling, so we match a curated synonym list.
-  * Machine id must look like <TYPE><sep><NUMBER> (e.g. "CNC 3", "cnc-3").
+  * Machine id may be digits or spoken number words (e.g. "CNC 3",
+    "C N C three", "cnc munu"). Other names still need the clarify flow.
 PRODUCTION would swap this for a fine-tuned multilingual intent model and an
 ASR that emits word-level confidence instead of a single transcript score.
 """
@@ -16,13 +17,32 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
+from functools import lru_cache
+
+from .languages import EXTRA_PRIORITY, EXTRA_SYMPTOMS, detect_hazards, normalise_machine_numbers
 
 MACHINE_TYPES = ["CNC", "PUMP", "LOOM"]
 
 # Romanised-Tamil / English synonym buckets -> canonical symptom keyword.
+@lru_cache(maxsize=512)
+def _word_re(word: str) -> re.Pattern:
+    # Short words must be whole words (plus a plain English ending), so "off"
+    # does not fire inside "office" or "jam" inside "konjam". Longer stems may
+    # prefix a word, so "vibrat" still matches "vibrating".
+    w = re.escape(word)
+    if len(word) <= 4:
+        return re.compile(rf"(?<!\w){w}(?:s|es|ed|ing|y|er|ped|ping)?(?!\w)")
+    return re.compile(rf"(?<!\w){w}")
+
+
+def _word_hit(word: str, text: str) -> bool:
+    return bool(_word_re(word).search(text))
+
+
 SYMPTOM_SYNONYMS = {
-    "vibration": ["vibration", "vibrate", "nadukkam", "adikkudhu", "shake"],
-    "sound": ["sound", "noise", "osai", "satham"],
+    # Matching is by substring, so stems cover inflections ("vibrat" -> vibrating).
+    "vibration": ["vibrat", "nadukkam", "adikkudhu", "shake", "shaking"],
+    "sound": ["sound", "noise", "noisy", "noicy", "noicey", "osai", "satham", "loud"],
     "leak": ["leak", "ozhukudhu", "ozhuku", "kasivu", "drip", "varudhu"],
     "coolant": ["coolant", "kulant", "coolent"],
     "overheat": ["overheat", "hot", "sudu", "soodu", "heating", "heat"],
@@ -35,15 +55,50 @@ SYMPTOM_SYNONYMS = {
 
 # Danger terms -> immediate human escalation. Mix of English + Tamil.
 DANGER_TERMS = [
-    "spark", "sparks", "poritharu", "smoke", "pukai", "fire", "neruppu",
-    "burning", "erigiradhu", "shock", "current adikudhu", "electric shock",
-    "hot oil", "sudu oil", "sudana oil", "hot-oil", "blast",
+    "spark", "sparks", "theepori", "thee pori", "poritharu", "smoke", "pukai",
+    "pugai", "புகை", "தீப்பொறி", "நெருப்பு", "fire", "flame", "neruppu",
+    "burning", "burning smell", "erigiradhu", "karug", "shock", "current adikudhu",
+    "current adikkudhu", "electric shock", "மின்சாரம் தாக்", "hot oil",
+    "sudu oil", "sudana oil", "hot-oil", "blast",
 ]
 
 PRIORITY_HINTS = {
     "high": ["urgent", "high", "seekiram", "romba", "immediately", "udane"],
-    "low": ["low", "later", "appuram", "medium"],
+    "medium": ["medium", "normal priority"],
+    "low": ["low", "later", "appuram"],
 }
+
+# Speech-to-text often writes machine numbers as words.  Keep this local and
+# deterministic so a machine id never depends on a network NLU service.
+NUMBER_WORDS = {
+    "onnu": "1", "ondru": "1", "one": "1",
+    "rendu": "2", "irandu": "2", "two": "2",
+    "moonu": "3", "munu": "3", "three": "3", "thri": "3",
+    "naalu": "4", "nalu": "4", "four": "4",
+    "anju": "5", "ainthu": "5", "five": "5",
+    "aaru": "6", "six": "6",
+    "yezhu": "7", "ezhu": "7", "seven": "7",
+    "ettu": "8", "eight": "8",
+    "onbadhu": "9", "ombodhu": "9", "nine": "9",
+    "pathu": "10", "ten": "10",
+}
+
+
+def normalise_spoken(text: str) -> str:
+    """Normalise common ASR spellings: 'C N C three' / 'cnc munu' -> 'cnc 3'."""
+    low = f" {text.lower()} "
+    low = re.sub(r"\bc\s*n\s*c\b", " cnc ", low)
+    low = re.sub(r"सीएनसी|சிஎன்சி|సిఎన్‌సి|ಸಿಎನ್‌ಸಿ|സിഎൻസി", " cnc ", low)
+    # Multilingual number words, only directly after a machine type.
+    low = normalise_machine_numbers(low)
+    low = re.sub(
+        r"\b(?:c|see|si)\s*(?:n|en|and)\s*(?:c|see|si)\b", " cnc ", low
+    )
+    low = re.sub(r"\bpump\b|\bpamp\b", " pump ", low)
+    low = re.sub(r"\bloom\b|\blum\b", " loom ", low)
+    for word, digit in NUMBER_WORDS.items():
+        low = re.sub(rf"\b{re.escape(word)}\b", f" {digit} ", low)
+    return low
 
 
 @dataclass
@@ -63,10 +118,10 @@ class Intent:
 
 
 def extract(text: str, confidence: float = 1.0) -> Intent:
-    low = text.lower()
+    low = normalise_spoken(text)
     intent = Intent(raw=text, confidence=confidence)
 
-    # Machine type + number, e.g. "cnc 3", "cnc-3", "pump2".
+    # Machine type + number, e.g. "cnc 3", "C N C three", "pump2".
     for mtype in MACHINE_TYPES:
         m = re.search(rf"{mtype.lower()}\s*[-#]?\s*(\d+)", low)
         if m:
@@ -78,13 +133,22 @@ def extract(text: str, confidence: float = 1.0) -> Intent:
             intent.machine_type = mtype
 
     for canon, words in SYMPTOM_SYNONYMS.items():
-        if any(w in low for w in words):
+        extra = EXTRA_SYMPTOMS.get(canon, [])
+        if any(_word_hit(w, low) for w in (*words, *extra)):
             intent.symptoms.append(canon)
 
-    intent.danger = [d for d in DANGER_TERMS if d in low]
+    # Rule-based danger terms plus the six-language hazard detector. Both can
+    # only add hazards; nothing downstream may remove one.
+    danger = [d for d in DANGER_TERMS if d in low]
+    for label in detect_hazards(text):
+        if label not in danger:
+            danger.append(label)
+    intent.danger = danger
 
+    # Whole words only: "slow" must not mean "low priority".
     for level, words in PRIORITY_HINTS.items():
-        if any(w in low for w in words):
+        extra = EXTRA_PRIORITY.get(level, [])
+        if any(re.search(rf"\b{re.escape(w)}\b", low) for w in (*words, *extra)):
             intent.priority = level
             break
 

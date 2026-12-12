@@ -7,8 +7,10 @@ correction like "Illa, medium priority".
 """
 from __future__ import annotations
 
+import hashlib
+import json
 import sqlite3
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass
 
 from .intent import Intent, extract
 from .retrieval import Match
@@ -25,6 +27,13 @@ class Draft:
     manual_page: int | None = None
     source: str = ""
     fix: str = ""
+    version: int = 1
+
+    @property
+    def digest(self) -> str:
+        """Stable digest of exactly what the operator was asked to confirm."""
+        payload = json.dumps(asdict(self), sort_keys=True, separators=(",", ":"))
+        return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
 
     def read_back(self) -> str:
         who = f", assign to {self.technician}" if self.technician else ""
@@ -47,6 +56,10 @@ def compose_reply(match: Match, part_stock: int | None, part_name: str) -> str:
         bits.append(f"Approved knowledge padi: {doc.fix}")
     elif doc.kind == "chat":
         bits.append(f"Repair chat la sollirukaanga: {doc.fix}")
+    elif doc.kind == "maker_manual":
+        # No plant fix yet; the maker's manual page is the cited source.
+        bits.append(f"Plant la idhukku munnaadi fix illa. {doc.source} padi: {doc.text}")
+        return ". ".join(bits) + "."
     else:  # manual
         bits.append(doc.fix)
 

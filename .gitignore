@@ -4,3 +4,4 @@ __pycache__/
 shopfloor.db
 .env
 .pytest_cache/
+var/

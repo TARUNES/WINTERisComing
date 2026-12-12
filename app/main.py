@@ -1,123 +1,165 @@
-"""ShopFloor Voice - FastAPI app (API + static front-end in one process).
+﻿"""ShopFloor Voice - FastAPI app (API + operator UI + supervisor dashboard).
 
-Dialog state machine:
+Dialog state machine (same for HTTP, chat and live voice):
     diagnose -> (escalate | clarify | draft) -> correct* -> confirm -> commit
-Writes (work order, part reservation, WhatsApp) happen ONLY on /confirm.
+Writes happen ONLY in service.confirm_and_commit after the exact read-back
+digest is confirmed. HTTP handlers here are thin wrappers over app.service.
 """
 from __future__ import annotations
 
-import os
-import uuid
-from datetime import datetime
+import html
+import io
+import json
+import time
 from pathlib import Path
+from urllib.parse import quote, urlsplit
 
-from fastapi import FastAPI, HTTPException
-from fastapi.responses import FileResponse
+import segno
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
-from . import db
-from .dialog import Draft, apply_correction, compose_reply, seed_draft
-from .intent import extract
-from .models import (ApproveIn, ConfirmIn, CorrectIn, DiagnoseIn, DraftIn,
-                     KnowledgeIn)
-from .notify import send_whatsapp
-from .retrieval import RetrievalService
-from .safety import assess
+from . import db, manuals, metrics, service
+from .api_voice import router as voice_router
+from .eval import run_eval
+from .events import bus
+from .gate import GateRejection
+from .gemini import gemini
+from .ingest import ParseError, delete_document, ingest_bytes, list_documents
+from .languages import LANGUAGES
+from .models import ApproveIn, CloseIn, ConfirmIn, CorrectIn, DiagnoseIn, DraftIn, KnowledgeIn, RejectIn
+from .observability import RateLimiter, configure_logging, log_request, security_headers
+from .offscript import run_offscript
+from .preflight import is_demo, run_preflight
+from .settings import settings
+
+configure_logging(settings.log_level)
+_problems = settings.validate()
+if _problems:
+    raise RuntimeError("Refusing to start: " + "; ".join(_problems))
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 
-app = FastAPI(title="ShopFloor Voice", version="1.0")
-
-# In-memory session store (prototype only). A draft lives here until /confirm.
+# Shared state lives in app.service; these names keep older callers and tests working.
+conn = service.conn
+retriever = service.retriever
+WRITE_LOCK = service.WRITE_LOCK
 SESSIONS: dict[str, dict] = {}
 
-conn = db.connect()
-db.init_db(conn)
-retriever = RetrievalService(conn)
+app = FastAPI(title="ShopFloor Voice", version="3.0")
+limiter = RateLimiter(settings.rate_limit_per_minute)
+RATE_LIMITED = ("/diagnose", "/api/session", "/ingest/upload", "/correct", "/confirm")
+UI_PAGES = ("/", "/console")
 
 
-def _confidence_threshold() -> float:
-    try:
-        return float(os.environ.get("CONFIDENCE_THRESHOLD", "0.6"))
-    except ValueError:
-        return 0.6
+@app.middleware("http")
+async def _middleware(request: Request, call_next):
+    started = time.perf_counter()
+    path = request.url.path
+    if request.method == "POST" and path.startswith(RATE_LIMITED):
+        client = request.client.host if request.client else "unknown"
+        if not limiter.allow(f"{client}:{path.split('/')[1]}"):
+            response = JSONResponse({"detail": {"error": "rate_limited",
+                                                "instruction": "Too many requests. Wait a "
+                                                               "moment and try again."}},
+                                    status_code=429)
+            security_headers(response)
+            return response
+    response = await call_next(request)
+    security_headers(response)
+    if path.startswith(("/static/", "/m/")) or path in UI_PAGES:
+        # Revalidate UI files every load (ETag makes it cheap) so a redesign
+        # never shows a stale cached layout.
+        response.headers.setdefault("Cache-Control", "no-cache")
+    log_request(request.method, path, response.status_code,
+                int((time.perf_counter() - started) * 1000))
+    return response
 
 
-def _machine(machine_id: str | None):
-    if not machine_id:
-        return None
-    row = conn.execute("SELECT * FROM machines WHERE id=?", (machine_id,)).fetchone()
-    return dict(row) if row else None
+def _http(exc: GateRejection) -> HTTPException:
+    return HTTPException(exc.status_code, exc.to_response())
+
+
+def _publish_result(kind: str, result: dict) -> None:
+    """Mirror HTTP/chat outcomes onto the dashboard stream."""
+    action = result.get("action")
+    data = {"channel": "http", "action": action,
+            "machine_id": (result.get("intent") or {}).get("machine_id")
+            or (result.get("work_order") or {}).get("machine_id"),
+            "language": (result.get("intent") or {}).get("language")}
+    if action == "escalate":
+        bus.publish("escalation_status", result.get("session_id") or "",
+                    ticket=(result.get("escalation") or {}).get("id"),
+                    reasons=result.get("reasons"), severity="critical", **data)
+    elif action == "committed":
+        bus.publish("action", result.get("session_id") or "", tool="work_order",
+                    status="done", detail=f"WO#{result['work_order']['id']}", **data)
+    else:
+        bus.publish(kind, result.get("session_id") or "", **data)
 
 
 # ----------------------------------------------------------------------------
-# Core dialog: diagnose
+# Core dialog: text and audio
 # ----------------------------------------------------------------------------
 @app.post("/diagnose")
 def diagnose(body: DiagnoseIn):
-    intent = extract(body.transcript, body.confidence)
-    # Allow a resolved machine id (from a disambiguation answer) to override.
-    if body.machine_id:
-        intent.machine_id = body.machine_id
-        intent.machine_type = body.machine_id.split("-")[0]
+    try:
+        result = service.diagnose(
+            transcript=body.transcript, confidence=body.confidence,
+            session_id=body.session_id, machine_id=body.machine_id,
+            language=body.language, started=time.perf_counter(),
+        )
+    except GateRejection as exc:
+        raise _http(exc) from exc
+    _publish_result("diagnose", result)
+    return result
 
-    machine = _machine(intent.machine_id)
 
-    # 1) SAFETY first -------------------------------------------------------
-    verdict = assess(intent, machine)
-    if verdict.escalate:
-        return {
-            "action": "escalate",
-            "reasons": verdict.reasons,
-            "reply": ("Idhu safety issue. Naan supervisor ku udane flag "
-                      "panren, machine la velai pannaadheenga. "
-                      "A human supervisor has been alerted."),
-            "intent": _intent_public(intent),
-        }
-
-    # 2) DISAMBIGUATE if machine unclear or transcript confidence low -------
-    threshold = _confidence_threshold()
-    if not intent.has_clear_machine or body.confidence < threshold:
-        candidates = _candidate_machines(intent.machine_type)
-        if len(candidates) != 1 or body.confidence < threshold:
-            if candidates:
-                opts = " ah, ".join(c["id"] for c in candidates[:2]) + " ah?"
-                question = f"Enna machine? {opts}"
-            else:
-                question = "Enna machine sollunga? (eg CNC 3)"
-            return {
-                "action": "clarify",
-                "question": question,
-                "candidates": candidates,
-                "intent": _intent_public(intent),
-            }
-
-    # 3) RETRIEVE + draft ---------------------------------------------------
-    query = body.transcript
-    matches = retriever.search(query, machine_type=intent.machine_type,
-                               machine_id=intent.machine_id, top_k=3)
-    if not matches:
-        return {"action": "none",
-                "reply": "Sorry, matching fix kidaikala. Supervisor ah koopdunga.",
-                "intent": _intent_public(intent)}
-
-    best = matches[0]
-    part_stock, part_name = _part_info(best.doc.part_sku)
-    reply = compose_reply(best, part_stock, part_name)
-    draft = seed_draft(intent, best, conn)
-
-    sid = body.session_id or uuid.uuid4().hex[:8]
-    SESSIONS[sid] = {"draft": draft, "intent": _intent_public(intent)}
-
-    return {
-        "action": "diagnose",
-        "session_id": sid,
-        "reply": reply,
-        "sources": [{"kind": m.doc.source and m.doc.kind, "source": m.doc.source,
-                     "score": round(m.score, 3), "fix": m.doc.fix} for m in matches],
-        "suggested_draft": draft.to_dict(),
-        "intent": _intent_public(intent),
-    }
+@app.post("/diagnose/audio")
+async def diagnose_audio(
+    file: UploadFile = File(...),
+    session_id: str | None = Form(None),
+    machine_id: str | None = Form(None),
+    confidence: float | None = Form(None),
+    language: str | None = Form(None),
+):
+    if not retriever.gemini.available:
+        raise HTTPException(503, {
+            "error": "gemini_unavailable",
+            "instruction": "Use browser speech or typed transcript.",
+        })
+    audio = await file.read()
+    if not audio or len(audio) < 100:
+        raise HTTPException(400, "audio clip is empty")
+    if len(audio) > 5_000_000:
+        raise HTTPException(413, "audio clip is too large (max 5 MB)")
+    started = time.perf_counter()
+    usage_before = (gemini.usage.tokens_in, gemini.usage.tokens_out)
+    try:
+        machine_ids = [r["id"] for r in conn.execute(
+            "SELECT id FROM machines WHERE plant_id=?", (settings.plant_id,))]
+        understanding = gemini.understand_audio(
+            audio, file.content_type or "audio/webm", machine_ids)
+    except Exception as exc:
+        raise HTTPException(503, {
+            "error": "gemini_audio_failed",
+            "instruction": "Switch to browser speech or type the transcript.",
+        }) from exc
+    if not understanding.transcript.strip():
+        raise HTTPException(422, "no speech detected in the clip")
+    try:
+        result = service.diagnose(
+            transcript=understanding.transcript,
+            confidence=confidence if confidence is not None else understanding.confidence,
+            session_id=session_id, machine_id=machine_id, hints=understanding,
+            started=started, usage_before=usage_before, language=language,
+        )
+    except GateRejection as exc:
+        raise _http(exc) from exc
+    result["transcript"] = understanding.transcript
+    result["audio_mode"] = "gemini"
+    _publish_result("diagnose", result)
+    return result
 
 
 # ----------------------------------------------------------------------------
@@ -125,159 +167,366 @@ def diagnose(body: DiagnoseIn):
 # ----------------------------------------------------------------------------
 @app.post("/draft")
 def make_draft(body: DraftIn):
-    sess = _session(body.session_id)
-    draft: Draft = sess["draft"]
-    return {"action": "draft", "session_id": body.session_id,
-            "read_back": draft.read_back(), "draft": draft.to_dict()}
+    try:
+        return service.issue_readback(body.session_id, spoken=True)
+    except GateRejection as exc:
+        raise _http(exc) from exc
 
 
 @app.post("/correct")
 def correct(body: CorrectIn):
-    sess = _session(body.session_id)
-    draft: Draft = sess["draft"]
-    apply_correction(draft, body.correction, conn)
-    return {"action": "correct", "session_id": body.session_id,
-            "read_back": draft.read_back(), "draft": draft.to_dict()}
+    try:
+        result = service.correct(body.session_id, body.correction, spoken=True)
+    except GateRejection as exc:
+        raise _http(exc) from exc
+    if result.get("action") == "escalate":
+        _publish_result("correct", result)
+    return result
 
 
 @app.post("/confirm")
 def confirm(body: ConfirmIn):
-    sess = _session(body.session_id)
-    draft: Draft = sess["draft"]
-
-    # 1) create work order
-    created = datetime.now().isoformat(timespec="seconds")
-    cur = conn.execute(
-        "INSERT INTO work_orders (created_at, machine_id, symptom, priority, "
-        "technician, part_sku, manual_page, status) VALUES (?,?,?,?,?,?,?,?)",
-        (created, draft.machine_id, draft.symptom, draft.priority,
-         draft.technician, draft.part_sku, draft.manual_page, "open"),
-    )
-    wo_id = cur.lastrowid
-
-    # 2) reserve the spare part (decrement stock, bump reserved)
-    reservation = None
-    if draft.part_sku:
-        part = conn.execute("SELECT * FROM parts WHERE sku=?",
-                            (draft.part_sku,)).fetchone()
-        if part and part["stock"] > 0:
-            conn.execute(
-                "UPDATE parts SET stock=stock-1, reserved=reserved+1 WHERE sku=?",
-                (draft.part_sku,))
-            reservation = {"sku": draft.part_sku, "name": draft.part_name,
-                           "remaining": part["stock"] - 1}
-
-    # 3) mark machine down + notify technician via WhatsApp (mock by default)
-    conn.execute("UPDATE machines SET status='down', down_since=COALESCE(down_since,?) "
-                 "WHERE id=? AND status!='down'", (created, draft.machine_id))
-    conn.commit()
-
-    notification = None
-    if draft.technician:
-        tech = conn.execute("SELECT * FROM technicians WHERE name=?",
-                            (draft.technician,)).fetchone()
-        if tech:
-            body_msg = (f"WO#{wo_id} {draft.machine_id}: {draft.symptom} "
-                        f"[{draft.priority}]. Fix: {draft.fix} "
-                        f"(ref {draft.source}). Part: {draft.part_name or 'n/a'}.")
-            notification = send_whatsapp(conn, tech["whatsapp"], tech["name"], body_msg)
-
-    result = {
-        "action": "committed",
-        "work_order": {"id": wo_id, "machine_id": draft.machine_id,
-                       "symptom": draft.symptom, "priority": draft.priority,
-                       "technician": draft.technician, "part_sku": draft.part_sku,
-                       "manual_page": draft.manual_page, "status": "open",
-                       "created_at": created},
-        "reservation": reservation,
-        "notification": notification,
-        "reply": (f"Work order #{wo_id} create pannachu, {draft.part_name or 'part'} "
-                  f"reserve pannachu, {draft.technician or 'technician'} ku WhatsApp "
-                  f"anuppiduchu. Repair mudinjadhum sollunga."),
-    }
-    SESSIONS.pop(body.session_id, None)
+    try:
+        result = service.confirm_and_commit(
+            body.session_id, body.digest, machine_id=body.machine_id,
+            priority=body.priority, part_sku=body.part_sku, via=body.via,
+            operator_words=body.operator_words, channel="http",
+        )
+    except GateRejection as exc:
+        raise _http(exc) from exc
+    if not result.get("idempotent_replay"):
+        _publish_result("commit", result)
     return result
 
 
 # ----------------------------------------------------------------------------
-# Learning loop
+# Learning loop + knowledge gaps
 # ----------------------------------------------------------------------------
 @app.post("/knowledge/submit")
 def knowledge_submit(body: KnowledgeIn):
-    machine = _machine(body.machine_id)
-    mtype = machine["type"] if machine else None
-    created = datetime.now().isoformat(timespec="seconds")
-    cur = conn.execute(
-        "INSERT INTO knowledge (created_at, machine_id, machine_type, symptom, "
-        "what_worked, parts_used, author, approved) VALUES (?,?,?,?,?,?,?,0)",
-        (created, body.machine_id, mtype, body.symptom, body.what_worked,
-         body.parts_used, body.author),
-    )
-    conn.commit()
-    return {"action": "knowledge_pending", "knowledge_id": cur.lastrowid,
-            "message": "Supervisor approval kaaga wait aagudhu."}
+    try:
+        return service.submit_knowledge(body.machine_id, body.symptom, body.what_worked,
+                                        body.parts_used, body.author)
+    except GateRejection as exc:
+        raise _http(exc) from exc
 
 
 @app.post("/knowledge/approve")
 def knowledge_approve(body: ApproveIn):
-    row = conn.execute("SELECT * FROM knowledge WHERE id=?",
-                       (body.knowledge_id,)).fetchone()
-    if not row:
-        raise HTTPException(404, "knowledge not found")
-    conn.execute("UPDATE knowledge SET approved=1 WHERE id=?", (body.knowledge_id,))
+    try:
+        result = service.approve_knowledge(body.knowledge_id)
+    except GateRejection as exc:
+        raise _http(exc) from exc
+    bus.publish("knowledge_approved", "", knowledge_id=body.knowledge_id)
+    return result
+
+
+@app.post("/knowledge/reject")
+def knowledge_reject(body: RejectIn):
+    try:
+        return service.reject_knowledge(body.knowledge_id, body.reason)
+    except GateRejection as exc:
+        raise _http(exc) from exc
+
+
+@app.post("/workorders/{wo_id}/close")
+def close_work_order(wo_id: int, body: CloseIn):
+    try:
+        result = service.close_work_order(wo_id, body.what_worked,
+                                          parts_used=body.parts_used, author=body.author)
+    except GateRejection as exc:
+        raise _http(exc) from exc
+    bus.publish("approval_pending", "", knowledge_id=result["knowledge_id"], wo_id=wo_id)
+    return result
+
+
+@app.get("/knowledge/gaps")
+def knowledge_gaps():
+    rows = conn.execute(
+        "SELECT * FROM knowledge_gaps WHERE plant_id=? ORDER BY resolved, id DESC",
+        (settings.plant_id,),
+    )
+    return db.rows_to_dicts(rows)
+
+
+@app.post("/knowledge/gaps/{gap_id}/resolve")
+def resolve_gap(gap_id: int):
+    conn.execute("UPDATE knowledge_gaps SET resolved=1 WHERE id=? AND plant_id=?",
+                 (gap_id, settings.plant_id))
     conn.commit()
-    retriever.reindex()  # now searchable
-    return {"action": "knowledge_approved", "knowledge_id": body.knowledge_id,
-            "message": "Knowledge base la join aayiduchu. Next shift ku useful."}
+    return {"action": "gap_resolved", "gap_id": gap_id}
+
+
+# ----------------------------------------------------------------------------
+# Document ingestion
+# ----------------------------------------------------------------------------
+@app.post("/ingest/upload")
+async def ingest_upload(
+    file: UploadFile = File(...),
+    kind: str = Form("auto"),
+    machine_type: str = Form(""),
+    machine_id: str = Form(""),
+):
+    data = await file.read()
+    if len(data) > 15_000_000:
+        raise HTTPException(413, "file too large (max 15 MB)")
+    try:
+        result = ingest_bytes(conn, file.filename or "upload", data, kind=kind,
+                              machine_type=machine_type, machine_id=machine_id)
+    except ParseError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    retriever.reindex()
+    return result
+
+
+@app.get("/ingest/documents")
+def ingest_documents():
+    return list_documents(conn)
+
+
+@app.delete("/ingest/documents")
+def ingest_delete(filename: str):
+    deleted = delete_document(conn, filename)
+    retriever.reindex()
+    return {"deleted_chunks": deleted, "filename": filename}
+
+
+# ----------------------------------------------------------------------------
+# Metrics / evaluation / call summaries
+# ----------------------------------------------------------------------------
+@app.get("/metrics")
+def get_metrics():
+    return metrics.summary(conn)
+
+
+@app.post("/eval/run")
+def eval_run():
+    payload = run_eval(retriever).payload
+    db.set_meta(conn, "eval_last", json.dumps(payload, ensure_ascii=False))
+    return payload
+
+
+@app.get("/eval/last")
+def eval_last():
+    raw = db.get_meta(conn, "eval_last")
+    if not raw:
+        raise HTTPException(404, "no eval has been run yet")
+    return json.loads(raw)
+
+
+@app.post("/eval/offscript")
+def eval_offscript():
+    payload = run_offscript()
+    db.set_meta(conn, "offscript_last", json.dumps(payload, ensure_ascii=False))
+    return payload
+
+
+@app.get("/eval/offscript/last")
+def eval_offscript_last():
+    raw = db.get_meta(conn, "offscript_last")
+    if not raw:
+        raise HTTPException(404, "off-script pack has not been run yet")
+    return json.loads(raw)
+
+
+@app.get("/api/safety")
+def api_safety():
+    return metrics.safety(conn)
+
+
+@app.get("/preflight")
+@app.get("/api/preflight")
+def preflight(request: Request):
+    return run_preflight(conn, retriever, request=request)
+
+
+@app.get("/calls")
+def calls():
+    rows = conn.execute(
+        "SELECT * FROM call_events WHERE plant_id=? AND event IN "
+        "('diagnose','refusal','escalate','commit','close') ORDER BY id DESC LIMIT 60",
+        (settings.plant_id,),
+    )
+    out = []
+    for row in rows:
+        item = dict(row)
+        item["sources"] = json.loads(item.pop("sources_json") or "[]")
+        item["actions"] = json.loads(item.pop("actions_json") or "[]")
+        out.append(item)
+    return out
+
+
+# ----------------------------------------------------------------------------
+# Health
+# ----------------------------------------------------------------------------
+@app.get("/healthz")
+def healthz():
+    return {"status": "ok"}
+
+
+@app.get("/readyz")
+def readyz():
+    try:
+        conn.execute("SELECT 1").fetchone()
+        ready = bool(retriever.docs)
+    except Exception as exc:  # pragma: no cover - defensive
+        return JSONResponse({"status": "not_ready", "reason": type(exc).__name__}, 503)
+    if not ready:
+        return JSONResponse({"status": "not_ready", "reason": "index empty"}, 503)
+    return {"status": "ready", "documents": len(retriever.docs)}
+
+
+@app.get("/health")
+def health():
+    from .api_voice import voice_mode
+    from .voice.call import CALLS
+
+    counts = {}
+    for table in ("machines", "parts", "tickets", "manual_excerpts", "chats",
+                  "technicians", "work_orders", "knowledge", "escalations",
+                  "sessions", "ingested_chunks", "knowledge_gaps", "call_events"):
+        counts[table] = conn.execute(
+            f"SELECT COUNT(*) c FROM {table} WHERE plant_id=?",
+            (settings.plant_id,),
+        ).fetchone()["c"]
+    return {
+        "status": "ok",
+        "app_env": settings.app_env,
+        "plant_id": settings.plant_id,
+        "plant_name": settings.plant_name,
+        "embedder": bool(retriever._embedder),
+        "retrieval_backend": retriever.backend_name,
+        "gemini": {
+            "configured": bool(settings.gemini_api_key),
+            "available": retriever.gemini.available,
+            "model": settings.gemini_model,
+            "embed_model": settings.gemini_embed_model,
+        },
+        "live": {
+            "configured": settings.live_enabled,
+            "backend": voice_mode(),
+            "model": settings.live_models()[0] if settings.live_enabled else None,
+            "active_calls": len(CALLS),
+        },
+        "languages": list(LANGUAGES),
+        "demo": is_demo(conn),
+        "public_base_url": settings.public_base_url,
+        "counts": counts,
+    }
 
 
 # ----------------------------------------------------------------------------
 # Read-only views
 # ----------------------------------------------------------------------------
-@app.get("/health")
-def health():
-    counts = {t: conn.execute(f"SELECT COUNT(*) c FROM {t}").fetchone()["c"]
-              for t in ("machines", "parts", "tickets", "manual_excerpts",
-                        "chats", "technicians", "work_orders", "knowledge")}
-    return {"status": "ok", "embedder": bool(retriever._embedder), "counts": counts}
-
-
 @app.get("/machines")
 def machines():
-    return db.rows_to_dicts(conn.execute("SELECT * FROM machines ORDER BY id"))
+    return db.rows_to_dicts(conn.execute(
+        "SELECT * FROM machines WHERE plant_id=? ORDER BY id", (settings.plant_id,)))
 
 
 @app.get("/inventory")
 def inventory():
-    return db.rows_to_dicts(conn.execute("SELECT * FROM parts ORDER BY sku"))
+    return metrics.inventory(conn)
+
+
+@app.get("/api/machines/{machine_id}/history")
+def machine_history(machine_id: str):
+    result = metrics.machine_history(conn, machine_id)
+    if result is None:
+        raise HTTPException(404, "machine not found")
+    return result
+
+
+# ---------------------------------------------------------------- manuals
+def _manual_http(exc: manuals.ManualError) -> HTTPException:
+    return HTTPException(exc.status_code, str(exc))
+
+
+@app.get("/api/manuals")
+def manuals_catalog():
+    return manuals.catalog()
+
+
+@app.get("/api/manuals/lookup")
+def manuals_lookup(machine_id: str, q: str = ""):
+    if not service.machine(machine_id.upper()):
+        raise HTTPException(404, "machine not found")
+    return service.manual_for(machine_id.upper(), q[:500]) or {"machine_id": machine_id}
+
+
+@app.get("/api/manuals/{doc_id}/search")
+def manuals_search(doc_id: str, q: str):
+    try:
+        manuals.document(doc_id)
+        return {"doc": doc_id, "results": manuals.search(doc_id, q[:300], limit=8)}
+    except manuals.ManualError as exc:
+        raise _manual_http(exc) from exc
+
+
+@app.get("/api/manuals/{doc_id}/page/{page}.png")
+def manuals_page_png(doc_id: str, page: int, scale: float = 1.0):
+    try:
+        png = manuals.render_png(doc_id, page, scale)
+    except manuals.ManualError as exc:
+        raise _manual_http(exc) from exc
+    # Files are pinned by sha256, so a rendered page never changes.
+    return Response(png, media_type="image/png",
+                    headers={"Cache-Control": "public, max-age=604800, immutable"})
+
+
+@app.get("/api/manuals/{doc_id}/page/{page}")
+def manuals_page(doc_id: str, page: int, q: str = ""):
+    try:
+        doc = manuals.document(doc_id)
+        phrases = [p for p in q.split("|") if p.strip()][:6] if q else []
+        return {"doc": doc_id, "title": doc["title"], "publisher": doc["publisher"],
+                "page": page, "label": manuals.page_label(doc, page), "pages": doc["pages"],
+                "image": f"/api/manuals/{doc_id}/page/{page}.png",
+                "highlights": manuals.highlight_boxes(doc_id, page, phrases) if phrases else []}
+    except manuals.ManualError as exc:
+        raise _manual_http(exc) from exc
 
 
 @app.get("/tickets")
 def tickets():
-    return db.rows_to_dicts(conn.execute("SELECT * FROM tickets ORDER BY date DESC"))
+    return db.rows_to_dicts(conn.execute(
+        "SELECT * FROM tickets WHERE plant_id=? ORDER BY date DESC",
+        (settings.plant_id,)))
 
 
 @app.get("/workorders")
 def workorders():
-    return db.rows_to_dicts(
-        conn.execute("SELECT * FROM work_orders ORDER BY id DESC"))
+    return db.rows_to_dicts(conn.execute(
+        "SELECT * FROM work_orders WHERE plant_id=? ORDER BY id DESC",
+        (settings.plant_id,)))
 
 
 @app.get("/whatsapp")
 def whatsapp():
-    return db.rows_to_dicts(
-        conn.execute("SELECT * FROM whatsapp_log ORDER BY id DESC"))
+    return db.rows_to_dicts(conn.execute(
+        "SELECT * FROM whatsapp_log WHERE plant_id=? ORDER BY id DESC",
+        (settings.plant_id,)))
 
 
 @app.get("/knowledge")
 def knowledge():
-    return db.rows_to_dicts(
-        conn.execute("SELECT * FROM knowledge ORDER BY id DESC"))
+    return db.rows_to_dicts(conn.execute(
+        "SELECT * FROM knowledge WHERE plant_id=? ORDER BY id DESC",
+        (settings.plant_id,)))
 
 
 @app.get("/technicians")
 def technicians():
-    return db.rows_to_dicts(conn.execute("SELECT * FROM technicians ORDER BY id"))
+    return db.rows_to_dicts(conn.execute(
+        "SELECT * FROM technicians WHERE plant_id=? ORDER BY id",
+        (settings.plant_id,)))
+
+
+@app.get("/escalations")
+def escalations():
+    return db.rows_to_dicts(conn.execute(
+        "SELECT * FROM escalations WHERE plant_id=? ORDER BY id DESC",
+        (settings.plant_id,)))
 
 
 @app.get("/demo/scenarios")
@@ -286,55 +535,115 @@ def scenarios():
 
 
 # ----------------------------------------------------------------------------
-# helpers
+# QR machine stickers
 # ----------------------------------------------------------------------------
-def _session(sid: str) -> dict:
-    sess = SESSIONS.get(sid)
-    if not sess:
-        raise HTTPException(404, "session not found or already committed")
-    return sess
+def clean_base(base: str | None) -> str | None:
+    """Validate a public base URL: http(s) only, a host, no credentials, no
+    query or fragment. Returns it without a trailing slash, or None if empty."""
+    if base is None or not base.strip():
+        return None
+    base = base.strip()
+    try:
+        parts = urlsplit(base)
+        host = parts.hostname
+        parts.port  # noqa: B018 - raises ValueError on a bad port
+    except ValueError as exc:
+        raise HTTPException(400, "invalid base URL") from exc
+    if (parts.scheme not in ("http", "https") or not host or parts.username
+            or parts.password or parts.query or parts.fragment):
+        raise HTTPException(400, "base must be an http(s) URL without credentials, "
+                                 "query or fragment")
+    return base.rstrip("/")
 
 
-def _part_info(sku: str):
-    if not sku:
-        return None, ""
-    row = conn.execute("SELECT stock, name FROM parts WHERE sku=?", (sku,)).fetchone()
-    if not row:
-        return None, ""
-    return row["stock"], row["name"]
+def _qr_base(request: Request, base: str | None) -> str:
+    explicit = clean_base(base)
+    if explicit:
+        return explicit
+    try:
+        configured = clean_base(settings.public_base_url)
+    except HTTPException:
+        configured = None
+    return configured or str(request.base_url).rstrip("/")
 
 
-def _candidate_machines(machine_type: str | None):
-    # Down machines are the likely culprits, so offer them first.
-    order = "ORDER BY (status='down') DESC, id"
-    if machine_type:
-        rows = conn.execute(f"SELECT id, name, status FROM machines WHERE type=? "
-                            f"{order} LIMIT 3", (machine_type,)).fetchall()
-    else:
-        rows = conn.execute(f"SELECT id, name, status FROM machines {order} "
-                            f"LIMIT 3").fetchall()
-    return db.rows_to_dicts(rows)
+@app.get("/api/qr")
+def api_qr(request: Request, base: str | None = None, machine_id: str | None = None):
+    resolved = _qr_base(request, base)
+    if machine_id and not service.machine(machine_id):
+        raise HTTPException(404, "machine not found")
+    return {"base": resolved, "url": f"{resolved}/m/{machine_id}" if machine_id else resolved}
 
 
-def _intent_public(intent) -> dict:
-    return {"machine_id": intent.machine_id, "machine_type": intent.machine_type,
-            "symptoms": intent.symptoms, "danger": intent.danger,
-            "priority": intent.priority, "confidence": intent.confidence}
+@app.get("/qr/sheet", response_class=HTMLResponse)
+def qr_sheet(request: Request, base: str | None = None):
+    explicit = clean_base(base)
+    suffix = f"?base={quote(explicit, safe='')}" if explicit else ""
+    cards = []
+    for m in conn.execute("SELECT id, name, line FROM machines WHERE plant_id=? "
+                          "ORDER BY id", (settings.plant_id,)):
+        cards.append(
+            f'<div class="card"><img src="/qr/{m["id"]}.svg{suffix}" alt="QR {m["id"]}">'
+            f'<h2>{m["id"]}</h2><p>{m["name"]} Â· Line {m["line"]}</p>'
+            f'<small>Scan to report a fault</small></div>'
+        )
+    shown = html.escape(_qr_base(request, base))
+    return f"""<!doctype html><html><head><meta charset="utf-8">
+<title>ShopFloor Voice machine QR stickers</title>
+<link rel="stylesheet" href="/static/qr.css?v=4"></head>
+<body><h1>Machine QR stickers Â· {settings.plant_name}</h1>
+<p>Scanning opens ShopFloor Voice with that machine already selected.</p>
+<p><small>Links point to {shown}</small></p>
+<div class="grid">{''.join(cards)}</div></body></html>"""
+
+
+@app.get("/qr/{machine_id}.svg")
+def qr_svg(machine_id: str, request: Request, base: str | None = None):
+    if not service.machine(machine_id):
+        raise HTTPException(404, "machine not found")
+    url = _qr_base(request, base) + f"/m/{machine_id}"
+    out = io.BytesIO()
+    segno.make(url, error="m").save(out, kind="svg", scale=5, border=2, xmldecl=False)
+    return Response(out.getvalue(), media_type="image/svg+xml")
+
+
+@app.get("/m/{machine_id}")
+def machine_entry(machine_id: str):
+    if not service.machine(machine_id):
+        raise HTTPException(404, "machine not found")
+    return FileResponse(STATIC_DIR / "index.html")
+
+
+@app.get("/console")
+def console():
+    return FileResponse(STATIC_DIR / "console.html")
 
 
 DEMO_SCENARIOS = [
-    {"id": "normal", "label": "Normal fix (CNC-3 spindle vibration)",
+    {"id": "normal", "lang": "ta", "label": "Tanglish Â· normal fix (CNC-3)",
      "transcript": "Anna, CNC 3 la spindle la vibration sound varudhu, coolant um leak aagudhu",
      "confidence": 0.95, "correction": "Illa, medium priority"},
-    {"id": "noisy", "label": "Noisy / ambiguous machine name",
+    {"id": "noisy", "lang": "ta", "label": "Tanglish Â· noisy machine name",
      "transcript": "Anna CNC la vibration sound varudhu, number clear ah kekkala",
      "confidence": 0.45, "correction": None},
-    {"id": "danger", "label": "Dangerous -> escalate",
+    {"id": "danger", "lang": "ta", "label": "Tanglish Â· danger â†’ escalate",
      "transcript": "CNC 6 panel la smoke varudhu, spark um adikkudhu!",
+     "confidence": 0.9, "correction": None},
+    {"id": "hindi", "lang": "hi", "label": "Hinglish Â· pump coolant leak",
+     "transcript": "Bhaiya, pump 1 ke shaft se coolant leak ho raha hai",
+     "confidence": 0.95, "correction": "nahi, medium priority karo"},
+    {"id": "telugu", "lang": "te", "label": "Telugu Â· loom shuttle jam",
+     "transcript": "Anna, loom 1 lo shuttle jam ayindi, thread break avuthundi",
+     "confidence": 0.95, "correction": None},
+    {"id": "kannada", "lang": "kn", "label": "Kannada Â· CNC 6 fuse",
+     "transcript": "CNC 6 panel alli fuse hogide, machine dead aagide",
+     "confidence": 0.95, "correction": None},
+    {"id": "malayalam", "lang": "ml", "label": "Malayalam Â· hazard",
+     "transcript": "Pump 2 il ninnu choodu enna ozhukunnu, pukayundu",
      "confidence": 0.9, "correction": None},
 ]
 
-
+app.include_router(voice_router)
 # Serve the static SPA last so API routes take precedence.
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
