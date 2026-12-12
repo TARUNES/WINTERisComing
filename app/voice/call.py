@@ -21,7 +21,7 @@ from typing import Any
 from .. import scope, service
 from ..events import bus
 from ..gate import GateRejection
-from ..languages import HAZARD_LINES, detect_hazards
+from ..languages import HAZARD_LINES, LANGUAGES, detect_hazards, normalise_language
 from ..settings import settings
 from .genai_live import describe_live_error
 from .live import (
@@ -201,8 +201,9 @@ class CallController:
                 machine = (f" The operator scanned the QR for {self.state.machine_id}; that is "
                            f"the machine. Facts: {brief or self.state.machine_id}. Ask what is "
                            "wrong with it by name; do not read these facts out unless asked.")
+            lang = LANGUAGES[normalise_language(self.state.language)]["name"]
             msg = ("[SYSTEM] The operator just connected. Greet them in one short sentence in "
-                   f"their language and ask which machine has a problem.{machine}")
+                   f"{lang} and ask which machine has a problem.{machine}")
         self.resumed = True
         await self.send_to_model(msg)
 
@@ -288,7 +289,6 @@ class CallController:
         elif kind == "hazard_ack":
             bus.publish("hazard_ack", self.sid)
         elif kind == "language":
-            from ..languages import normalise_language
             self.state.language = normalise_language(msg.get("language"))
             await self.send_to_model(f"[SYSTEM] The operator switched the app language to "
                                      f"{self.state.language}. Reply in that language now.")
@@ -321,10 +321,12 @@ class CallController:
             await self._send_json({"type": "notice", "code": rej.code,
                                    "message": rej.instruction})
             return
+        lang = LANGUAGES[normalise_language(self.state.language)]["name"]
         await self.send_to_model(
             "[OPERATOR TAPPED YES] The operator confirmed on screen and the work order is "
-            "already filed. Do not call confirm_and_commit. Tell the operator this in one short "
-            f"sentence in their language. Result: {res['reply']}")
+            "already filed. Do not call confirm_and_commit. Tell the operator the result in one "
+            f"short sentence in {lang} (translate these facts, do not read them word for word): "
+            f"{res['reply']}")
 
     # ------------------------------------------------------------------ model -> server
     async def _on_event(self, ev: Any) -> None:

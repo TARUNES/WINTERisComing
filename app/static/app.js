@@ -79,12 +79,15 @@
     items.forEach((t) => wrap.append(el("span", cls || null, t)));
   }
 
-  function speak(text, force) {
-    if (!("speechSynthesis" in window) || !text) return;
-    if (calling && !force) return; // never a second voice during a live call
+  function speak(text, force, onEnd) {
+    if (!("speechSynthesis" in window) || !text || (calling && !force)) { // never a second voice during a live call
+      if (onEnd) onEnd();
+      return;
+    }
     const u = new SpeechSynthesisUtterance(text);
     u.lang = LOCALES[language] || "ta-IN";
     u.rate = 0.95;
+    if (onEnd) { u.onend = onEnd; u.onerror = onEnd; }
     speechSynthesis.cancel();
     speechSynthesis.speak(u);
   }
@@ -435,7 +438,8 @@
       case "reconnecting": setState("reconnecting"); break;
       case "caption": onCaption(ev); break;
       case "turn_end":
-        if (agentOpen && speakAloud && !calling) speak($("agentLine").textContent);
+        if (sample) sampleTurnEnd(agentOpen ? $("agentLine").textContent : "");
+        else if (agentOpen && speakAloud && !calling) speak($("agentLine").textContent);
         agentOpen = false;
         heardBubble = null;
         break;
@@ -456,7 +460,8 @@
         break;
       case "readback_spoken":
         readbackReady(true);
-        if (pendingCorrection) {
+        if (sample) sample.readback = true;
+        else if (pendingCorrection) {
           const c = pendingCorrection;
           pendingCorrection = null;
           setTimeout(() => sendText(c), 900);
@@ -474,9 +479,11 @@
           filed(lastWoId, filedActions);
           filedActions = [];
           sys(`WO #${lastWoId} filed`, "ok");
+          if (sample) sample.filed = true;
         }
         break;
       case "hazard":
+        if (sample) sample.hazard = true;
         showHazard(ev.hazards, ev.message);
         sys("Hazard · writes blocked", "danger");
         break;
@@ -512,7 +519,11 @@
     await new Promise((resolve, reject) => {
       const t = setTimeout(() => reject(new Error("timeout")), 8000);
       ws.onmessage = (m) => {
-        if (typeof m.data !== "string") { if (player) player.play(m.data); return; }
+        if (typeof m.data !== "string") {
+          if (player) player.play(m.data);
+          if (sample) sample.audio = true;
+          return;
+        }
         const ev = JSON.parse(m.data);
         if (ev.type === "ready") { clearTimeout(t); resolve(); }
         onEvent(ev);
@@ -724,6 +735,7 @@
   }
 
   async function stopCall() {
+    if (sample) { clearTimeout(sample.cap); sample = null; }
     calling = false;
     clearInterval(timer);
     $("callBtn").setAttribute("aria-pressed", "false");
@@ -820,15 +832,17 @@
   // Click also fires for Enter/Space, so the keyboard works the same way.
   const live = () => modes.voice === "live" && mode !== "ptt" && mode !== "browser" && mode !== "typed";
   $("callBtn").addEventListener("click", () => {
+    if (calling) { // a live call or a sample call: hang up
+      if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: "end" }));
+      else teardown();
+      return;
+    }
     if (!live()) {
       if (holding) stopHold();
       else startHold();
       return;
     }
-    if (calling) {
-      if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: "end" }));
-      else teardown();
-    } else startCall();
+    startCall();
   });
 
   function level() {
@@ -880,19 +894,98 @@
       wrap.append(b);
     });
   }
+  // ------------------------------------------------------------ sample calls
+  // A sample call runs like a phone call: the call opens and the agent greets,
+  // then each operator line is sent only after the agent has finished speaking.
+  // After the read-back the script applies its correction (if any) and taps Yes.
+  // The call hangs up once the work order is filed, a hazard is raised, or the
+  // agent has answered and nothing is left to say. No mic is used.
+  const FILE_IT = { ta: "Sari, work order podunga", hi: "Theek hai, work order bana do",
+    en: "Okay, please file the work order", te: "Sare, work order veyyandi",
+    kn: "Sari, work order haaki", ml: "Sheri, work order idu" };
+  let sample = null;
+
+  function sampleTurnEnd(text) {
+    const s = sample;
+    if (!s) return;
+    if (!s.audio && !text) return; // a tool-only turn: wait for the agent to speak
+    const spokeAudio = s.audio;
+    s.audio = false;
+    const next = () => setTimeout(() => sampleStep(s), 700);
+    if (spokeAudio) setTimeout(next, (player ? player.remaining() : 0) * 1000);
+    else speak(text, true, next); // offline voice: read the reply aloud first
+  }
+
+  function sampleSay(s, text) { s.idle = 0; sendText(text); }
+
+  function sampleStep(s) {
+    if (s !== sample || !ws) return;
+    if (s.filed || s.hazard) return endSampleCall();
+    if (!s.started) { s.started = true; return sampleSay(s, s.transcript); }
+    if (s.readback) {
+      s.readback = false;
+      if (s.correction) { const c = s.correction; s.correction = null; return sampleSay(s, c); }
+      s.idle = 0;
+      msg("user", "✓ Yes");
+      $("rbYes").disabled = true;
+      ws.send(JSON.stringify({ type: "confirm" }));
+      return;
+    }
+    if (s.reply) { const r = s.reply; s.reply = null; return sampleSay(s, r); }
+    // The agent answered without a read-back: ask once to file, then hang up.
+    if (s.fileIt && s.idle === 0) { s.idle = 1; sendText(FILE_IT[language] || FILE_IT.en); return; }
+    endSampleCall();
+  }
+
+  function endSampleCall() {
+    setTimeout(() => {
+      if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: "end" }));
+      else teardown();
+    }, 900);
+  }
+
   async function runScenario(s) {
     closeSheets();
     hideHazard();
+    if (calling || ws) await teardown();
     if (s.lang && s.lang !== language) { $("langSelect").value = s.lang; $("langSelect").dispatchEvent(new Event("change")); }
-    pendingCorrection = s.correction || null;
+    pendingCorrection = null;
     http = { sid: null, digest: null };
-    if (ws) { try { ws.close(); } catch (_) { /* ignore */ } ws = null; }
+    digest = null;
     lastHttpText = s.transcript;
-    if (await ensureSession()) { sendText(s.transcript); return; }
+    $("chatThread").innerHTML = "";
+    $("resultChips").innerHTML = "";
+    showManual(null);
+    // Create the speaker inside the tap so the browser allows audio.
+    if (window.ShopFloorAudio) {
+      try { player = new window.ShopFloorAudio.Player(); await player.start(); } catch (_) { player = null; }
+    }
+    if (!(await ensureSession())) {
+      if (player) { await player.stop(); player = null; }
+      return runScenarioHttp(s);
+    }
+    sample = { transcript: s.transcript, correction: s.correction || null, reply: s.reply || null,
+      fileIt: s.expect === "fix", started: false, audio: false, readback: false, filed: false,
+      hazard: false, idle: 0, cap: setTimeout(endSampleCall, 120000) };
+    const me = sample;
+    // Normally the greeting's turn end sends the first line; don't wait forever.
+    setTimeout(() => { if (sample === me && !me.started) sampleStep(me); }, 8000);
+    calling = true;
+    callStart = Date.now();
+    $("callBtn").setAttribute("aria-pressed", "true");
+    $("callBtn").setAttribute("aria-label", "End call");
+    $("modePill").dataset.mode = "call";
+    tickTimer();
+    timer = setInterval(tickTimer, 1000);
+    sys(`Sample call · ${s.label}`, "ok");
+  }
+
+  // No session at all (server unreachable over WebSocket): plain HTTP, read aloud.
+  async function runScenarioHttp(s) {
     msg("user", s.transcript);
     heard(s.transcript);
     await httpTurn(s.transcript, s.confidence);
-    if (pendingCorrection && http.digest) { const c = pendingCorrection; pendingCorrection = null; setTimeout(() => httpTurn(c), 900); }
+    if (s.correction && http.digest) setTimeout(() => httpTurn(s.correction), 900);
   }
 
   // ------------------------------------------------------------ boot

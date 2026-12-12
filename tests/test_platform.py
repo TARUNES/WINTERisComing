@@ -179,15 +179,15 @@ def test_health_and_readiness(fresh):
     assert set(h["languages"]) == {"ta", "hi", "en", "te", "kn", "ml"}
 
 
-@pytest.mark.parametrize("scenario_id", ["normal", "noisy", "danger", "hindi", "telugu",
-                                         "kannada", "malayalam"])
+@pytest.mark.parametrize("scenario_id", ["normal", "hindi", "english", "telugu", "kannada",
+                                         "malayalam", "noisy", "gap", "danger"])
 def test_every_demo_scenario_completes_over_http(fresh, scenario_id):
     s = next(x for x in fresh.client.get("/demo/scenarios").json() if x["id"] == scenario_id)
     r = fresh.client.post("/diagnose", json={"transcript": s["transcript"],
                                              "confidence": s["confidence"],
                                              "language": s["lang"]}).json()
-    expected = {"noisy": "clarify", "danger": "escalate", "malayalam": "escalate"}
-    assert r["action"] == expected.get(scenario_id, "diagnose"), r
+    expected = {"fix": "diagnose", "clarify": "clarify", "gap": "none", "hazard": "escalate"}
+    assert r["action"] == expected[s["expect"]], r
     if r["action"] == "diagnose":
         sid = r["session_id"]
         if s.get("correction"):

@@ -86,6 +86,9 @@
 
     level() { return levelOf(this.out, this.buf); }
 
+    // Seconds of queued speech still to play.
+    remaining() { return this.ctx ? Math.max(0, this.next - this.ctx.currentTime) : 0; }
+
     // Barge-in: drop everything queued immediately.
     flush() {
       for (const s of this.sources) {
