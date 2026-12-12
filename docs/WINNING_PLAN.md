@@ -297,7 +297,9 @@ configured.
 
 ### Still not done / not verified
 
-- **P2-1 Gemini Live barge-in:** not implemented. Push-to-talk is the core.
+- **P2-1 Gemini Live barge-in:** not implemented at this point; implemented
+  later in v3 (see below) behind `LIVE_BACKEND=genai`. The "mid-sentence
+  illa interrupts and corrects" check has no automated test.
 - **P2-4 real 85 dB noise test:** not measured. Low-confidence logic is tested,
   but no acoustic or phone-microphone accuracy is claimed.
 - **Real Telegram/WhatsApp delivery:** not run (no chat ID/credentials for a

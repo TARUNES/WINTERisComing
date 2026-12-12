@@ -28,7 +28,7 @@ fixes. The ⓘ buttons explain how each figure is computed.
 
 ### 0:20–1:20 · Live call in Tanglish (the core loop)
 Tap the big **mic** button (language Tamil / Tanglish, set in **⋯**). Say:
-> "Anna, CNC 3 la spindle la vibration sound varudhu, coolant um leak aagudhu."
+> "Anna, CNC 3 la spindle vibration varudhu, coolant um leak aagudhu."
 
 - Gemini answers in Tanglish **with its sources**: 12 March ticket, manual
   page 41, two spare bearings in stock. Source chips appear under the orb.
@@ -37,17 +37,17 @@ Tap the big **mic** button (language Tamil / Tanglish, set in **⋯**). Say:
   tank and pump*. Tap it: the actual page of the Haas Mill Operator's Manual,
   with the sentences "Check the coolant level each eight-hour shift" and "clean
   the chip basket on the coolant tank" boxed in orange. Step 3 jumps to the
-  coolant pump diagram (F2.7). Below: **Fixed before** (12 March ticket on this
-  same CNC-3, then CNC-4 and CNC-5), the FAQ, and Haas's own coolant-tank video.
+  coolant pump diagram (F2.7). Below: **Fixed before** (the 12 March ticket and
+  earlier work orders on this same CNC-3), the FAQ, and Haas's own coolant-tank video.
   > "That is not a summary. That is the maker's page, with the exact lines the
   > operator needs, next to how this plant fixed it last time."
 - The read-back sheet slides up: CNC-3, high priority, Murugan, Spindle Bearing
-  6205. **Yes stays disabled until the read-back has been spoken.**
+  6205. **Yes, file stays disabled (it reads *Wait*) until the read-back has been spoken.**
 - Interrupt mid-sentence: **"Illa, medium priority."** The agent stops, the
   card becomes **v2 medium**.
 > "Nothing is filed yet. The model cannot write: the server only accepts a yes
 > that comes after the spoken read-back, for this exact version."
-- Say **"Aamaam, file pannunga"** (or tap **Yes**). Console **Calls** and
+- Say **"Aamaam, file pannunga"** (or tap **Yes, file**). Console **Calls** and
   **Floor**: work order created, bearing reserved, Murugan messaged, the
   machine shows an open job.
 
@@ -68,7 +68,7 @@ model, its manual guides and its FAQ sit above its fix timeline.
 New call, say:
 > "CNC 6 panel la smoke varudhu, spark um adikkudhu!"
 
-- Full-screen **STOP THE MACHINE**; console **Alerts** turns red.
+- Full-screen **STOP** alert; console **Alerts** turns red.
 - Say "aamaam" anyway: the gate blocks it (*hazard_active*). Hazards are
   detected by code in six languages, not only by the prompt.
 - Open the console **Safety** screen: the hazard stopped and the blocked write
@@ -81,7 +81,8 @@ Type **"CNC 3 office lunch menu enna"** → *no verified fix*; it appears in
 Scanning a machine QR (`/qr/sheet`) skips the question.
 
 ### 2:40–3:00 · Learns, measurably
-Say or type **"close WO 1 bearing maathinaen, vibration poiduchu"** → console
+Say or type **"close WO 63 bearing maathinaen, vibration poiduchu"** (WO 63 is
+the CNC-3 order filed above on a fresh demo database) → console
 **Approvals** (J/K to move, **A** to approve). Open **Eval** and run it: 80
 queries in six languages, 28 off-topic refusals, 45 hazard cases, every miss
 listed.
@@ -94,15 +95,16 @@ listed.
 1. **Live voice** (Gemini Live): needs network + `LIVE_BACKEND=genai`.
 2. **Chat** (speech-bubble button) over the same session: same tools, same gate.
 3. **Push-to-talk**: tap the mic, speak, tap again to send; Gemini clip or browser speech.
-4. **Scenarios** in the **⋯** sheet: one tap runs a full call.
+4. **Sample calls** in the **⋯** sheet: one tap runs a full call.
 
 All four use the same gate and commit path. The mode pill on the operator
 screen shows the active rung.
 
 ## Rehearsal checklist
-- [ ] `.\tasks.ps1 manuals` once on the demo laptop (needs internet; about
-      42 MB). It prints `all highlights verified`. Without it, cards still
-      show steps and page numbers, but no page images.
+- [ ] `.\tasks.ps1 manuals` once on the demo laptop. The PDFs (about 42 MB)
+      are committed in `data/manuals`; it re-downloads only missing ones
+      (needs internet then). It prints `all highlights verified`. Without the
+      PDFs, cards still show steps and page numbers, but no page images.
 - [ ] Open `http://127.0.0.1:8000/preflight` (or console **Start**): every check
       is green, or you know which rung to use instead.
 - [ ] **Rotate the Gemini key and Telegram token** if they were ever shared;

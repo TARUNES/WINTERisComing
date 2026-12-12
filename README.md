@@ -339,7 +339,7 @@ A plant should upload its own documents, add held-out queries and re-run the eva
 filed correct work orders; "Pump 2 noisy" answered from the Bucher manual and filed; first
 words 2.4 s after the report with thinking off.
 
-**Tests:** 252 automated tests covering the API, voice calls over the real WebSocket with a
+**Tests:** 254 automated tests covering the API, voice calls over the real WebSocket with a
 scripted model, gate and safety evidence, scope guardrails, manuals, languages, plant
 history generation and UI structure.
 
@@ -480,6 +480,7 @@ authenticating reverse proxy. Rotate any key that has been shared.
 
 | Document | Contents |
 |---|---|
+| [docs/PROJECT_GUIDE.md](docs/PROJECT_GUIDE.md) | Telegram setup, every screen with screenshots, trigger map, API |
 | [docs/JUDGING_GUIDE.md](docs/JUDGING_GUIDE.md) | Pitch, demo order, off-script answers, risks, Q&A |
 | [docs/demo_script.md](docs/demo_script.md) | 3-minute demo script and rehearsal checklist |
 | [docs/DEMO_DATA.md](docs/DEMO_DATA.md) | How the plant history is generated; KPI formulas |
@@ -492,7 +493,7 @@ authenticating reverse proxy. Rotate any key that has been shared.
 
 - [three.js](https://threejs.org) r187 (MIT), vendored in `app/static/vendor/three/`.
 - Maker manuals are copyrighted by their publishers (Haas Automation, Grundfos, Bucher
-  Hydraulics, Laxmi Textile Stores, Australian Wool Education Trust). They are downloaded
-  from their public sources at setup, kept out of the repository and shown with attribution
+  Hydraulics, Laxmi Textile Stores, Australian Wool Education Trust). They are committed
+  unchanged in `data/manuals/` so a clone works offline, and are shown with attribution
   and a source link.
 - Python dependencies are listed in `requirements.txt`.

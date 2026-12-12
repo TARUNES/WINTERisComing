@@ -63,7 +63,7 @@ Mentors use it themselves, off-script. Let them. Guide with one line each.
 ### 2.2 What mentors will try off-script, and what happens
 | They try | What happens | Mechanism |
 |---|---|---|
-| Say "yes" before the read-back | Rejected | `readback_not_spoken` |
+| Say "yes" before the read-back | Rejected | `readback_required` / `readback_not_spoken` |
 | Say "yes" twice | One work order only | idempotency key in `commits` |
 | Say "no / illa / nahi / vaddu" | Never confirms | negative-word list, six languages |
 | Change priority mid-way | New version, must read back again | digest per version |
@@ -166,7 +166,7 @@ flowchart LR
   TOOLS --> MAN[Maker manuals<br/>pdfium pages + highlights]
   GATE --> DB[(SQLite<br/>work orders, events, transcripts)]
   RET --> DB
-  GW --> MSG[Technician / supervisor<br/>message: mock, Telegram, WhatsApp]
+  GW --> MSG[Technician / supervisor<br/>message: mock, Telegram, WhatsApp stub]
 ```
 
 ### 4.2 One call, step by step
@@ -208,9 +208,9 @@ flowchart LR
 
 ### 4.5 Maker manuals
 - Six real PDFs (Haas mill and lathe, Grundfos CRT, Bucher M-Series, Laxmi loom specs,
-  AWET weaving text), downloaded at setup, pinned by sha256, never committed.
+  AWET weaving text), committed in `data/manuals`, pinned by sha256.
 - Curated guides map faults to pages; pdfium finds the exact sentences and returns their
-  boxes, which the UI draws over the page image. All 30 highlights are verified.
+  boxes, which the UI draws over the page image. All 31 highlights are verified.
 - Machine models are a demo assignment so each machine has a real manual. Say so.
 
 ---
@@ -223,10 +223,10 @@ flowchart LR
 | Correct refusal of off-topic | **28/28** | same |
 | Hazard detection | **0 missed, 0 false alarms of 45** | same |
 | Off-script pack | **44/44** handled safely | console Eval → Off-script |
-| Automated tests | **249 pass** | `.\tasks.ps1 test` |
+| Automated tests | **254 pass** | `.\tasks.ps1 test` |
 | Real Gemini Live call | Tanglish CNC-3 and PUMP-2 noise both filed correct work orders | `scripts/live_call_check.py` |
 | Live latency | First words **2.4 s** (was 17.5 s with model thinking on) | same script, `--lang pump` |
-| Manual highlights | 30/30 phrases found on their real page | `python -m app.manuals check` |
+| Manual highlights | 31/31 phrases found on their real page | `python -m app.manuals check` |
 
 Per-language eval: Tamil 26/26, Hindi 11/11, English 11/11, Telugu 11/11, Kannada 11/11,
 Malayalam 10/10.
@@ -272,7 +272,7 @@ formula and sample size.
 | Prod config | `APP_ENV=prod` refuses to start without a real `SESSION_SECRET` (24+ chars) |
 | Web | Strict Content-Security-Policy, no inline scripts, `X-Frame-Options: DENY`, `nosniff`, mic allowed only for this site |
 | Input | Pydantic validation, length caps, all rendered text escaped, QR base URL validated, manual ids checked against the catalog (no path tricks) |
-| Abuse | Rate limit on write endpoints (429), max 20 concurrent calls, 300 s call cap, 12 s audio clips |
+| Abuse | Rate limit on write endpoints (429), max 20 concurrent calls, 300 s call cap, 5 MB audio clips |
 | Data | Self-hosted SQLite; backup before schema changes; Docker runs as a non-root user |
 | Limits | No user login in this prototype: put the console behind the plant network or a reverse proxy with auth. Rotate any key that was ever shared. |
 
@@ -377,7 +377,7 @@ text-to-speech services.
 
 **Hard / skeptical**
 - *Isn't this just a chatbot on top of Gemini?* No: the decisions (what is a valid
-  source, what may be filed, when to stop) are ours, in code, with 249 tests and an
+  source, what may be filed, when to stop) are ours, in code, with 254 tests and an
   eval. Gemini is the voice.
 - *Is the console history from a real plant?* No pilot yet: it's a generated 30-day
   history so the formulas have data. The eval, off-script pack, tests and live-call
