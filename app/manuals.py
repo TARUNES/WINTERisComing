@@ -1,9 +1,9 @@
 """Real maker manuals: download, page images, exact-phrase highlights, lookup.
 
-The PDFs (Haas, Grundfos, Bucher, Laxmi, AWET) are copyrighted, so they are
-downloaded at setup into var/manuals/ and never committed:
+The PDFs (Haas, Grundfos, Bucher, Laxmi, AWET) are committed in data/manuals/
+so a clone works offline. Copyright stays with each maker; see the NOTICE there.
 
-    python -m app.manuals fetch      # download + verify sha256
+    python -m app.manuals fetch      # re-download any missing PDF + verify sha256
     python -m app.manuals check      # every curated highlight exists on its page
 
 When a fault is reported, lookup() picks the curated guide for that machine's
@@ -32,7 +32,9 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 LIBRARY_FILE = ROOT / "data" / "manual_library.json"
-MANUALS_DIR = ROOT / "var" / "manuals"
+# Committed with the repo so a fresh clone has every page; `fetch` re-downloads
+# and verifies them if any are missing.
+MANUALS_DIR = ROOT / "data" / "manuals"
 USER_AGENT = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
               "(KHTML, like Gecko) Chrome/131.0 Safari/537.36")
 SCALES = (0.6, 1.0, 1.6, 2.2)
@@ -229,8 +231,11 @@ def render_png(doc_id: str, page: int, scale: float = 1.0, base: Path | None = N
         image = _doc_handle(doc_id, base)[page - 1].render(scale=scale).to_pil()
         buf = io.BytesIO()
         image.save(buf, format="PNG", optimize=True)
-    cache.parent.mkdir(parents=True, exist_ok=True)
-    cache.write_bytes(buf.getvalue())
+    try:
+        cache.parent.mkdir(parents=True, exist_ok=True)
+        cache.write_bytes(buf.getvalue())
+    except OSError:
+        pass  # read-only install (e.g. Docker): serve without caching
     return buf.getvalue()
 
 

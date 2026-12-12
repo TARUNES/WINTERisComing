@@ -15,11 +15,11 @@ import time
 import uuid
 from datetime import datetime, timedelta
 
-from . import db, manuals
+from . import db, manuals, scope
 from .dialog import Draft, apply_correction, compose_reply, seed_draft
 from .gate import GateRejection, WriteGate
 from .gemini import Understanding, gemini
-from .intent import extract
+from .intent import SEARCH_WORDS, extract
 from .languages import HAZARD_LINES, normalise_language
 from .metrics import record_event
 from .notify import send_whatsapp
@@ -400,6 +400,21 @@ def diagnose(*, transcript: str, confidence: float = 1.0,
             "intent": intent_public(intent, lang),
         }
 
+    # Scope guardrail (after hazards, so safety always runs first).
+    verdict_scope = scope.classify(transcript, machine_id=intent.machine_id,
+                                   symptoms=intent.symptoms)
+    if verdict_scope != "in_scope":
+        log_gate_block(verdict_scope, session_id=session_id, machine_id=intent.machine_id,
+                       transcript=transcript, language=lang, channel=channel)
+        return {
+            "action": "none",
+            "reason": verdict_scope,
+            "reply": scope.reply(lang),
+            "sources": [],
+            "writes_blocked": True,
+            "intent": intent_public(intent, lang),
+        }
+
     threshold = settings.confidence_threshold
     if not machine_id and (not intent.has_clear_machine or confidence < threshold):
         candidates = candidate_machines(intent.machine_type)
@@ -420,7 +435,8 @@ def diagnose(*, transcript: str, confidence: float = 1.0,
                 "intent": intent_public(intent, lang),
             }
 
-    matches = retriever.search(transcript, machine_type=intent.machine_type,
+    matches = retriever.search(search_text(transcript, intent.symptoms),
+                               machine_type=intent.machine_type,
                                machine_id=intent.machine_id, top_k=3)
     manual_only = None
     if not matches:
@@ -958,6 +974,46 @@ def manual_match(intent, transcript: str):
         machine_type=intent.machine_type, fix=f"{g['title']}: {steps}", part_sku="",
         manual_page=label, technician=TECH_FOR_TYPE.get(intent.machine_type or "")))
     return match, found
+
+
+def search_text(transcript: str, symptoms: list[str]) -> str:
+    """Live speech often arrives in Tamil/Devanagari/... script while tickets and
+    manuals are in English. For mostly non-Latin reports, add the English words of
+    the symptoms the rules found, so "ஹீட் அதிகமா இருக்கு" also searches "overheating heat"."""
+    letters = [ch for ch in transcript if ch.isalpha()]
+    native = sum(1 for ch in letters if ord(ch) > 0x2FF)
+    if not symptoms or not letters or native / len(letters) < 0.3:
+        return transcript
+    extra = " ".join(SEARCH_WORDS[s] for s in symptoms if s in SEARCH_WORDS)
+    return f"{transcript} {extra}"
+
+
+def machine_roster() -> str:
+    """One line per machine for the voice prompt, so the agent never invents one."""
+    lines = []
+    for m in db.rows_to_dicts(conn.execute(
+            "SELECT id, name, line FROM machines WHERE plant_id=? ORDER BY id",
+            (settings.plant_id,))):
+        entry = manuals.machine_entry(m["id"]) or {}
+        model = f", {entry['model']}" if entry.get("model") else ""
+        lines.append(f"- {m['id']}: {m['name']}{model}, line {m['line']}")
+    return "\n".join(lines)
+
+
+def machine_brief(machine_id: str | None) -> str:
+    """A short spoken-context summary of one machine (QR calls start with this)."""
+    m = machine(machine_id)
+    if not m:
+        return ""
+    entry = manuals.machine_entry(m["id"]) or {}
+    status = machine_status(m["id"])
+    jobs = status["open_jobs"]
+    state = ("down" if status["state"] == "down"
+             else f"open job #{jobs[0]['id']} with {jobs[0]['technician']}" if jobs else "running")
+    last = service_history(m["id"], 1)["history"]
+    last_txt = f"; last repair {last[0]['date'][:10]}: {last[0]['fix']}" if last else ""
+    model = f", {entry['model']}" if entry.get("model") else ""
+    return f"{m['id']} ({m['name']}{model}, line {m['line']}): {state}{last_txt}"
 
 
 def service_history(machine_id: str, limit: int = 3) -> dict:

@@ -51,6 +51,18 @@ def test_a_cnc_fix_is_never_offered_for_a_pump(client):
         assert "CNC" not in s["source"], s
 
 
+@pytest.mark.parametrize("machine,text,source", [
+    ("CNC-3", "வைப்ரேஷன் வருது, கூலன்ட் லீக்", "Past ticket 2026-03-12 (CNC-3)"),
+    ("PUMP-1", "कूलेंट लीक हो रहा है", "Past ticket 2026-05-15 (PUMP-1)"),
+    ("LOOM-1", "நூல் அடிக்கடி அறுந்து போகுது", "Past ticket 2026-08-28 (LOOM-1)"),
+])
+def test_native_script_speech_finds_the_plant_fix(client, machine, text, source):
+    # Live speech arrives in Tamil/Devanagari script; tickets are in English.
+    r = client.post("/diagnose", json={"transcript": text, "confidence": 0.95,
+                                       "machine_id": machine}).json()
+    assert r["action"] == "diagnose" and r["sources"][0]["source"] == source
+
+
 def test_symptom_words_match_whole_words():
     from app.intent import extract
     assert "jam" not in extract("Pump 2 la konjam noise", 1.0).symptoms  # konjam

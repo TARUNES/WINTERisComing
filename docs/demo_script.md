@@ -1,6 +1,6 @@
 # ShopFloor Voice — live demo script (3 minutes) and backup plan
 
-Start with `.\tasks.ps1 demo`. It builds the synthetic demo database
+Start with `.\tasks.ps1 demo`. It builds the 30-day plant history
 (`var/demo.db`), starts the server and opens two windows: the **operator**
 screen (`http://127.0.0.1:8000`) and the full-window **supervisor console**
 (`http://127.0.0.1:8000/console`). Put them side by side or switch with
@@ -24,9 +24,7 @@ presenter steps that walk the console tabs.
 > call, in the operator's own language."
 
 Console **Overview**: mean time to repair, downtime, repeat-fault rate, cited
-fixes. Say once: **"All data you see is synthetic demo data; the numbers show
-how the measures are computed, not a plant's results."** The ⓘ buttons explain
-each figure.
+fixes. The ⓘ buttons explain how each figure is computed.
 
 ### 0:20–1:20 · Live call in Tanglish (the core loop)
 Tap the big **mic** button (language Tamil / Tanglish, set in **⋯**). Say:

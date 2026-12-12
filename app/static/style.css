@@ -238,6 +238,17 @@ body.op { min-height: 100vh; min-height: 100dvh; overflow: hidden; background: v
 .linkish { border: 0; background: none; color: var(--orange); font-weight: 700; cursor: pointer; padding: 0 2px; min-height: 28px; }
 .mv-links { display: flex; flex-wrap: wrap; gap: 8px; }
 .mv-links .btn.video::before { content: "\25B6"; font-size: 11px; color: var(--orange); }
+/* manual page as a chat message */
+.msg.manual-msg { max-width: 92%; padding: 0; background: none; border: 0; }
+.manual-bubble { display: grid; gap: 6px; width: 100%; padding: 10px; border-radius: 16px; text-align: left;
+  border: 1px solid rgba(251,146,60,.4); background: linear-gradient(135deg, rgba(251,146,60,.10), rgba(139,92,246,.08));
+  color: var(--ink); cursor: pointer; font: inherit; }
+.mb-page { position: relative; display: block; max-height: 260px; overflow: hidden; border-radius: 8px; background: #fff; }
+.mb-inner { position: relative; display: block; }
+.mb-page img { display: block; width: 100%; height: auto; }
+.manual-bubble strong { font-size: 15px; }
+.mb-meta, .mb-prev { font-size: 12px; color: var(--ink-2); }
+.mb-steps { margin: 0; padding-left: 18px; font-size: 13px; color: var(--ink); display: grid; gap: 2px; }
 @keyframes up { from { transform: translate(-50%, 30px); opacity: 0; } }
 .sheet-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
 .sheet-head h2 { margin: 0; font-size: 18px; display: flex; align-items: center; gap: 8px; }

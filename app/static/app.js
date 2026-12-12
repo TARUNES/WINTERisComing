@@ -181,10 +181,60 @@
       i.parentElement.classList.toggle("hidden", !hasImg);
     });
     if (hasImg) marks("manualThumbMarks", g.highlights);
+    chatManual(g);
     // The read-back covers the stage, so it carries its own way into the manual.
     $("rbManualKicker").textContent = $("manualKicker").textContent;
     $("rbManualTitle").textContent = $("manualTitle").textContent;
     $("rbManual").classList.toggle("hidden", !manual);
+  }
+
+  // The same manual page, as a picture message in the chat thread (voice or typed).
+  let lastChatManual = "";
+  function chatManual(g) {
+    if (!manual) return;
+    const key = g ? `${g.doc}:${g.page}` : `fixes:${manual.machine_id}`;
+    if (key === lastChatManual) return;
+    lastChatManual = key;
+    const li = el("li", "msg agent manual-msg");
+    const b = el("button", "manual-bubble");
+    b.type = "button";
+    b.setAttribute("aria-label", "Open manual page");
+    if (g && g.image && MANUAL_SRC.test(g.image)) {
+      const fig = el("span", "mb-page");
+      const img = document.createElement("img");
+      img.src = `${g.image}?scale=1.0`;
+      img.alt = `${g.doc_title} page ${g.label}`;
+      img.loading = "lazy";
+      const mk = el("span", "marks");
+      (g.highlights || []).forEach((h) => {
+        const i = document.createElement("i");
+        i.style.left = `${h.x * 100}%`; i.style.top = `${h.y * 100}%`;
+        i.style.width = `${h.w * 100}%`; i.style.height = `${h.h * 100}%`;
+        mk.append(i);
+      });
+      // Crop to the boxed lines: shift the page so the first highlight sits near the top.
+      const inner = el("span", "mb-inner");
+      inner.append(img, mk);
+      const first = (g.highlights || []).reduce((m, h) => Math.min(m, h.y), 1);
+      if (first < 1) inner.style.transform = `translateY(-${Math.max(0, first * 100 - 6).toFixed(1)}%)`;
+      fig.append(inner);
+      b.append(fig);
+    }
+    b.append(el("strong", null, g ? g.title : "Fixed before"),
+      el("span", "mb-meta", g ? `${manual.model} \u00B7 ${g.doc_title} \u00B7 p.${g.label}`
+        : (manual.past_fixes[0] || {}).fix || ""));
+    const steps = (manual.steps || []).slice(0, 3);
+    if (steps.length) {
+      const ol = el("ol", "mb-steps");
+      steps.forEach((s) => ol.append(el("li", null, `${s.text} (p.${s.label})`)));
+      b.append(ol);
+    }
+    const prev = (manual.past_fixes || [])[0];
+    if (prev && g) b.append(el("span", "mb-prev", `Before: ${prev.fix} \u00B7 ${prev.source}`));
+    b.addEventListener("click", openManual);
+    li.append(b);
+    $("chatThread").append(li);
+    $("chatThread").scrollTop = $("chatThread").scrollHeight;
   }
 
   function goPage(doc, page) {

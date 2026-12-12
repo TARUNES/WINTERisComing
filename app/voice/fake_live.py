@@ -148,6 +148,9 @@ class DemoBrain:
                 s.say(self._line(_GREETING))
             elif "remain" in text:
                 s.say("Time mudiya pogudhu. Summary: ellam record aayiduchu.")
+            elif "Scope check" in text:
+                m = re.search(r"Say exactly, in their language: (.+)$", text)
+                s.say(m.group(1) if m else "Naan indha plant machines pathi mattum help panren.")
             return
 
         self.last_text = text

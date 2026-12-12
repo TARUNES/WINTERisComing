@@ -6,7 +6,13 @@ ifeq ($(OS),Windows_NT)
 	PY=$(VENV)/Scripts/python.exe
 endif
 
-.PHONY: install run test lint eval smoke live-check docker reset ci
+.PHONY: start install run test lint eval smoke live-check docker reset ci
+
+# Fresh clone to running app. No .env needed (offline scripted voice).
+start:
+	test -x $(PY) || $(MAKE) install
+	$(PY) -m app.demo_seed --db var/demo.db --if-missing
+	SHOPFLOOR_DB=var/demo.db $(PY) -m uvicorn app.main:app --host 127.0.0.1 --port 8000
 
 install:
 	python -m venv $(VENV)

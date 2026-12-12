@@ -1,5 +1,5 @@
 {
-  "_note": "Real maker manuals and references. PDFs are downloaded at setup (python -m app.manuals fetch) into var/manuals/ and never committed. Page numbers are 1-based PDF page indexes; 'label' is the page number printed on the page. Every step, FAQ answer and highlight was checked against the downloaded file.",
+  "_note": "Real maker manuals and references. PDFs are committed in data/manuals/ (copyright stays with each maker); python -m app.manuals fetch re-downloads any missing file. Page numbers are 1-based PDF page indexes; 'label' is the page number printed on the page. Every step, FAQ answer and highlight was checked against the downloaded file.",
   "documents": [
     {
       "id": "haas_mill",

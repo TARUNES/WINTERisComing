@@ -5,3 +5,5 @@ shopfloor.db
 .env
 .pytest_cache/
 var/
+# Page images rendered from the committed manuals
+data/manuals/cache/

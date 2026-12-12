@@ -453,7 +453,12 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--db", default="var/demo.db", help="database file to (re)create")
     parser.add_argument("--now", default=None, help="ISO timestamp to treat as 'now'")
     parser.add_argument("--seed", type=int, default=DEFAULT_SEED)
+    parser.add_argument("--if-missing", action="store_true",
+                        help="only build the database when the file does not exist yet")
     args = parser.parse_args(argv)
+    if args.if_missing and Path(args.db).exists():
+        print(json.dumps({"db": args.db, "skipped": "already exists"}))
+        return
     now = datetime.fromisoformat(args.now) if args.now else None
     print(json.dumps(seed_database(args.db, now=now, seed_value=args.seed), indent=2))
 

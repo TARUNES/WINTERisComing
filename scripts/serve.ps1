@@ -1,5 +1,5 @@
-﻿# Supervised server: restarts uvicorn if it exits. Usage: .\scripts\serve.ps1 [-Db path] [-Port 8000] [-HostName 127.0.0.1]
-param([string]$Db = "var/final_demo.db", [int]$Port = 8000, [string]$HostName = "127.0.0.1")
+# Supervised server: restarts uvicorn if it exits. Usage: .\scripts\serve.ps1 [-Db path] [-Port 8000] [-HostName 127.0.0.1]
+param([string]$Db = "var/demo.db", [int]$Port = 8000, [string]$HostName = "127.0.0.1")
 $ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent $PSScriptRoot
 Set-Location $Root

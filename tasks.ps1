@@ -61,20 +61,53 @@ switch ($Task) {
   "smoke"      { & $Py scripts/live_smoke.py }
   "live-check" { & $Py scripts/live_call_check.py --lang ta }
   "docker"     { docker compose up --build }
-  "reset"      { Remove-Item -ErrorAction SilentlyContinue shopfloor.db, var\shopfloor.db }
+  "reset"      { Stop-Serve; Remove-Item -ErrorAction SilentlyContinue shopfloor.db, var\shopfloor.db, var\demo.db, var\demo.db-wal, var\demo.db-shm }
   "ci"         { & $Py -m ruff check app tests scripts; & $Py -m pytest -q; & $Py -m app.eval --by-language }
   "serve" {
-    $target = if ($Db) { $Db } elseif ($env:SHOPFLOOR_DB) { $env:SHOPFLOOR_DB } else { "var/final_demo.db" }
+    $target = if ($Db) { $Db } elseif ($env:SHOPFLOOR_DB) { $env:SHOPFLOOR_DB } else { "var/demo.db" }
+    # A fresh clone has no database yet: build the plant history once.
+    & $Py -m app.demo_seed --db $target --if-missing | Out-Null
+    # Keep the phone HTTPS link for QR codes if its tunnel is still running.
+    $urlFile = Join-Path $Var "phone_url.txt"
+    $tunnel = Get-CimInstance Win32_Process -Filter "Name='cloudflared.exe'" -ErrorAction SilentlyContinue |
+      Where-Object { $_.CommandLine -match "127\.0\.0\.1:$Port" }
+    if ($tunnel -and (Test-Path $urlFile) -and -not $env:PUBLIC_BASE_URL) {
+      $env:PUBLIC_BASE_URL = (Get-Content $urlFile | Select-Object -First 1).Trim()
+      "Phone link kept: $($env:PUBLIC_BASE_URL)"
+    }
     Stop-Serve
     Start-Serve $target
     return
   }
   "manuals" {
-    # Download the maker manuals (Haas, Grundfos, Bucher, Laxmi, AWET) into var\manuals,
+    # Verify the committed maker manuals in data\manuals (re-download any missing),
     # verify each sha256, then check every curated highlight is on its page.
     & $Py -m app.manuals fetch
     if ($LASTEXITCODE -ne 0) { "Some manuals failed; the app still shows steps and page numbers." }
     & $Py -m app.manuals check
+    return
+  }
+  "start" {
+    # Fresh clone to running app in one command. No .env needed: without a
+    # GEMINI_API_KEY the agent runs offline with the scripted voice.
+    if (-not (Test-Path $Py)) {
+      "Creating .venv and installing requirements (once)..."
+      python -m venv .venv
+      & $Py -m pip install -q -r requirements.txt
+      if ($LASTEXITCODE -ne 0) { throw "pip install failed" }
+    }
+    New-Item -ItemType Directory -Force -Path $Var | Out-Null
+    & $Py -m app.manuals fetch | Out-Null  # no-op when the committed PDFs verify
+    Stop-Serve
+    & $Py -m app.demo_seed --db var/demo.db --if-missing | Out-Null
+    Start-Serve "var/demo.db"
+    if (-not (Wait-Health 60)) { throw "Server did not report healthy on /health within 60 s. See var\server.log" }
+    $mode = if (Test-Path (Join-Path $PSScriptRoot ".env")) { "settings from .env" } else { "no .env: offline scripted voice" }
+    "Ready ($mode)"
+    "  Operator: http://127.0.0.1:$Port/"
+    "  Console:  http://127.0.0.1:$Port/console"
+    Start-Process "http://127.0.0.1:$Port/"
+    Start-Process "http://127.0.0.1:$Port/console"
     return
   }
   "demo" {
@@ -142,7 +175,8 @@ switch ($Task) {
     Set-Content -Path (Join-Path $Var "phone_url.txt") -Value $url
     # Restart the server with this link as its public address, so every QR code
     # and the phone screen use HTTPS. The process env wins over .env.
-    $target = if ($Db) { $Db } elseif (Test-Path (Join-Path $Var "demo.db")) { "var/demo.db" } else { "var/final_demo.db" }
+    $target = if ($Db) { $Db } else { "var/demo.db" }
+    & $Py -m app.demo_seed --db $target --if-missing | Out-Null
     $env:PUBLIC_BASE_URL = $url
     Stop-Serve
     Start-Serve $target | Out-Null
@@ -157,5 +191,5 @@ switch ($Task) {
     "It changes every time you run this. Stop the tunnel: Stop-Process -Id $($proc.Id)"
     return
   }
-  default      { "Tasks: install run test lint eval smoke live-check docker reset ci serve demo phone manuals" }
+  default      { "Tasks: start install run test lint eval smoke live-check docker reset ci serve demo phone manuals" }
 }

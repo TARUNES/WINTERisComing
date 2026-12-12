@@ -104,7 +104,7 @@ OVERVIEW_IDS = (
     "langMix nowLive nowOpen nowEsc nowApprovals nowGaps liveCalls liveFeed floorGrid callsList "
     "approvalsList escalationsList gapsList msgList uploadForm docFile docKind docMachineType "
     "docMachineId uploadStatus docsList evalBtn evalResults setupMachineStatus setupDocsStatus "
-    "setupEvalStatus setupCallStatus drawer drawerTitle drawerBody drawerClose main demoPill "
+    "setupEvalStatus setupCallStatus drawer drawerTitle drawerBody drawerClose main "
     "presentBtn impactStrip safetyBody").split()
 TABS = "overview live floor calls approvals alerts safety gaps stock docs eval start".split()
 
@@ -116,7 +116,6 @@ def test_console_keeps_ids_and_tabs():
     for tab in TABS:
         assert 'class="nav-item' in html and f'data-tab="{tab}"' in html, tab
         assert f'id="tab-{tab}"' in html, tab
-    assert re.search(r'id="demoPill"[^>]*\bhidden\b', html)
 
 
 def test_every_local_asset_url_is_versioned():

@@ -739,7 +739,6 @@
       ]);
       snap = { kpis, safety, health };
       $("plantName").textContent = health.plant_name;
-      $("demoPill").classList.toggle("hidden", !health.demo);
       $("onlinePill").textContent = health.live && health.live.backend === "live" ? "Online \u00B7 Live" : "Online \u00B7 Offline voice";
       $("onlinePill").classList.add("on");
       lc.forEach((c) => live.set(c.session_id, { ...(live.get(c.session_id) || {}), ...c }));

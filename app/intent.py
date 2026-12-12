@@ -53,6 +53,33 @@ SYMPTOM_SYNONYMS = {
     "thread": ["thread", "nool", "break"],
 }
 
+# Live speech is often transcribed in the operator's own script, so the same
+# buckets in Tamil, Devanagari, Telugu, Kannada and Malayalam letters.
+NATIVE_SYMPTOMS = {
+    "vibration": ["வைப்ரேஷன்", "வைப்ரேட்", "அதிர்வு", "நடுக்கம்", "कंपन", "वाइब्रेशन",
+                  "వైబ్రేషన్", "కంపనం", "ವೈಬ್ರೇಷನ್", "ಕಂಪನ", "വൈബ്രേഷൻ", "കമ്പനം"],
+    "sound": ["சத்தம்", "சத்தமா", "ஓசை", "நாய்ஸ்", "நாய்ஸி", "आवाज", "आवाज़", "शोर", "नॉइज़",
+              "శబ్దం", "సౌండ్", "ಶಬ್ದ", "ಸೌಂಡ್", "ശബ്ദം", "സൗണ്ട്"],
+    "leak": ["லீக்", "கசிவு", "ஒழுகு", "लीक", "रिसाव", "टपक", "లీక్", "ಲೀಕ್", "ಸೋರಿಕೆ",
+             "ലീക്ക്", "ചോർച്ച"],
+    "coolant": ["கூலன்ட்", "கூலண்ட்", "கூலன்", "कूलेंट", "कूलैंट", "కూలెంట్", "ಕೂಲಂಟ್", "കൂളന്റ്"],
+    "overheat": ["ஹீட்", "சூடு", "சூடா", "வெப்பம்", "ஓவர்ஹீட்", "गरम", "गर्म", "हीट", "ओवरहीट",
+                 "వేడి", "హీట్", "ಬಿಸಿ", "ಹೀಟ್", "ചൂട്", "ഹീറ്റ്"],
+    "jam": ["ஜாம்", "மாட்டிக்", "அடைப்பு", "जाम", "अटक", "జామ్", "ಜಾಮ್", "ജാം"],
+    "belt": ["பெல்ட்", "बेल्ट", "బెల్ట్", "ಬೆಲ್ಟ್", "ബെൽറ്റ്"],
+    "spindle": ["ஸ்பிண்டில்", "ஸ்பின்டில்", "ஸ்பிண்டல்", "स्पिंडल", "స్పిండిల్", "ಸ್ಪಿಂಡಲ್", "സ്പിൻഡിൽ"],
+    "fuse": ["ஃபியூஸ்", "பியூஸ்", "फ्यूज", "फ्यूज़", "ఫ్యూజ్", "ಫ್ಯೂಸ್", "ഫ്യൂസ്"],
+    "thread": ["நூல்", "த்ரெட்", "धागा", "దారం", "ದಾರ", "നൂൽ"],
+}
+
+# Retrieval words for each bucket: added to the search text so a report in any
+# script or spelling still meets the English words in tickets and manuals.
+SEARCH_WORDS = {
+    "vibration": "vibration", "sound": "noise sound", "leak": "leak", "coolant": "coolant",
+    "overheat": "overheating heat", "jam": "jam", "belt": "belt slipping",
+    "spindle": "spindle", "fuse": "fuse blown", "thread": "thread break",
+}
+
 # Danger terms -> immediate human escalation. Mix of English + Tamil.
 DANGER_TERMS = [
     "spark", "sparks", "theepori", "thee pori", "poritharu", "smoke", "pukai",
@@ -134,7 +161,9 @@ def extract(text: str, confidence: float = 1.0) -> Intent:
 
     for canon, words in SYMPTOM_SYNONYMS.items():
         extra = EXTRA_SYMPTOMS.get(canon, [])
-        if any(_word_hit(w, low) for w in (*words, *extra)):
+        native = NATIVE_SYMPTOMS.get(canon, [])
+        # Native-script words: plain substring (Indic vowel signs break \w boundaries).
+        if any(_word_hit(w, low) for w in (*words, *extra)) or any(w in text for w in native):
             intent.symptoms.append(canon)
 
     # Rule-based danger terms plus the six-language hazard detector. Both can

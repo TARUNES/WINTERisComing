@@ -164,7 +164,7 @@ def test_log_redaction():
     from app.observability import JsonFormatter, redact
 
     assert "secret123" not in redact("token=secret123 next")
-    assert "AQ.Ab8RN6IKabcdefghijklmnopqrstu" not in redact("key AQ.Ab8RN6IKabcdefghijklmnopqrstu")
+    assert "AQ.FakeKeyabcdefghijklmnopqrstu" not in redact("key AQ.FakeKeyabcdefghijklmnopqrstu")
     record = logging.LogRecord("shopfloor", logging.INFO, "x", 1,
                                "api_key: AIzaSyA1234567890abcdefghijk", None, None)
     assert "AIza" not in JsonFormatter().format(record)
