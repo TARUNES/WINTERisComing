@@ -481,8 +481,6 @@ authenticating reverse proxy. Rotate any key that has been shared.
 | Document | Contents |
 |---|---|
 | [docs/PROJECT_GUIDE.md](docs/PROJECT_GUIDE.md) | Telegram setup, every screen with screenshots, trigger map, API |
-| [docs/JUDGING_GUIDE.md](docs/JUDGING_GUIDE.md) | Pitch, demo order, off-script answers, risks, Q&A |
-| [docs/demo_script.md](docs/demo_script.md) | 3-minute demo script and rehearsal checklist |
 | [docs/DEMO_DATA.md](docs/DEMO_DATA.md) | How the plant history is generated; KPI formulas |
 | [docs/MARKET_NOTES.md](docs/MARKET_NOTES.md) | Sourced market and competitor notes |
 | [.env.example](.env.example) | Every configuration variable |
