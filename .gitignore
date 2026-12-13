@@ -7,3 +7,6 @@ shopfloor.db
 var/
 # Page images rendered from the committed manuals
 data/manuals/cache/
+
+# Operator fault photos (runtime)
+uploads/

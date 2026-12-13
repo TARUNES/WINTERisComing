@@ -45,29 +45,100 @@ def _send_telegram(chat_id: str, body: str) -> tuple[bool, str]:
         return False, f"failed:{type(exc).__name__}"
 
 
+def _send_telegram_photo(chat_id: str, caption: str, image_path: str) -> tuple[bool, str]:
+    """Send the fault photo with the work order as its caption. Never log the token."""
+    if not settings.telegram_bot_token:
+        return False, "no_token"
+    try:
+        with open(image_path, "rb") as fh:
+            response = httpx.post(
+                f"https://api.telegram.org/bot{settings.telegram_bot_token}/sendPhoto",
+                data={"chat_id": chat_id, "caption": caption[:1024]},
+                files={"photo": ("fault.jpg", fh, "image/jpeg")},
+                timeout=20.0,
+            )
+        response.raise_for_status()
+        return True, "sent_photo"
+    except Exception as exc:  # network boundary
+        return False, f"failed:{type(exc).__name__}"
+
+
+def _send_twilio_whatsapp(to: str, body: str) -> tuple[bool, str]:
+    """Send a WhatsApp message via Twilio REST API. Never log credentials."""
+    sid = os.environ.get("TWILIO_ACCOUNT_SID", "").strip()
+    token = os.environ.get("TWILIO_AUTH_TOKEN", "").strip()
+    from_num = os.environ.get("TWILIO_WHATSAPP_FROM", "").strip()
+    target = os.environ.get("TWILIO_WHATSAPP_TO", "").strip() or to
+    content_sid = os.environ.get("TWILIO_WHATSAPP_CONTENT_SID", "").strip()
+    if not (sid and token and from_num and target):
+        return False, "whatsapp_stub"
+    wa_from = from_num if from_num.startswith("whatsapp:") else f"whatsapp:{from_num}"
+    wa_to = target if target.startswith("whatsapp:") else f"whatsapp:{target}"
+    url = f"https://api.twilio.com/2010-04-01/Accounts/{sid}/Messages.json"
+    try:
+        response = httpx.post(
+            url,
+            auth=(sid, token),
+            data={"From": wa_from, "To": wa_to, "Body": body},
+            timeout=10.0,
+        )
+        if response.status_code == 400 and content_sid:
+            response = httpx.post(
+                url,
+                auth=(sid, token),
+                data={"From": wa_from, "To": wa_to, "ContentSid": content_sid},
+                timeout=10.0,
+            )
+            response.raise_for_status()
+            return True, "sent_template"
+        response.raise_for_status()
+        return True, "sent"
+    except Exception as exc:  # network boundary
+        return False, f"failed:{type(exc).__name__}"
+
+
 def send_whatsapp(conn: sqlite3.Connection, to: str, recipient_name: str, body: str,
-                  *, commit: bool = True, plant_id: str | None = None) -> dict:
+                  *, commit: bool = True, plant_id: str | None = None,
+                  image_path: str | None = None) -> dict:
     """Default mode is a local mock. WhatsApp and Telegram are opt-in."""
     whatsapp_enabled = os.environ.get("ENABLE_WHATSAPP", "false").lower() == "true"
     telegram_chat = _telegram_chat(to, recipient_name)
-    mode = "mock"
-    delivery = "stored_only"
+    telegram_enabled = bool(settings.telegram_bot_token and telegram_chat)
+
+    channels_ok: list[str] = []
+    channels_failed: list[str] = []
+    details: list[str] = []
 
     if whatsapp_enabled:
-        # --- REAL INTEGRATION HOOK (not exercised in the demo) -------------
-        # from twilio.rest import Client
-        # client = Client(os.environ["TWILIO_ACCOUNT_SID"],
-        #                 os.environ["TWILIO_AUTH_TOKEN"])
-        # client.messages.create(
-        #     from_=f"whatsapp:{os.environ['TWILIO_WHATSAPP_FROM']}",
-        #     to=f"whatsapp:{to}", body=body)
-        # -------------------------------------------------------------------
-        mode = "live"
-        delivery = "whatsapp_stub"
-    elif settings.telegram_bot_token and telegram_chat:
-        ok, detail = _send_telegram(telegram_chat, body)
-        mode = "telegram" if ok else "telegram_failed"
-        delivery = detail
+        wa_ok, wa_detail = _send_twilio_whatsapp(to, body)
+        if wa_detail == "whatsapp_stub":
+            channels_ok.append("live")
+        elif wa_ok:
+            channels_ok.append("whatsapp")
+        else:
+            channels_failed.append("whatsapp_failed")
+        details.append(f"whatsapp:{wa_detail}")
+
+    if telegram_enabled and telegram_chat:
+        if image_path and os.path.exists(image_path):
+            tg_ok, tg_detail = _send_telegram_photo(telegram_chat, body, image_path)
+        else:
+            tg_ok, tg_detail = _send_telegram(telegram_chat, body)
+        if tg_ok:
+            channels_ok.append("telegram")
+        else:
+            channels_failed.append("telegram_failed")
+        details.append(f"telegram:{tg_detail}")
+
+    if channels_ok:
+        mode = "+".join(channels_ok)
+        delivery = "; ".join(details) if len(details) > 1 else details[0].split(":", 1)[1]
+    elif channels_failed:
+        mode = "+".join(channels_failed)
+        delivery = "; ".join(details)
+    else:
+        mode = "mock"
+        delivery = "stored_only"
 
     created = datetime.now().isoformat(timespec="seconds")
     cur = conn.execute(

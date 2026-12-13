@@ -10,10 +10,12 @@ import functools
 import hashlib
 import inspect
 import json
+import os
 import re
 import time
 import uuid
 from datetime import datetime, timedelta
+from pathlib import Path
 
 from . import db, manuals, scope
 from .dialog import Draft, apply_correction, compose_reply, seed_draft
@@ -36,6 +38,55 @@ WRITE_LOCK = db.DB_LOCK
 conn = db.connect()
 db.init_db(conn)
 retriever = RetrievalService(conn)
+
+
+# ----------------------------------------------------------------------------
+# Operator fault photos (optional): one image per call session, sent to the
+# technician with the work order. Stored on disk next to the database; never
+# required — if no photo is attached, every flow behaves exactly as before.
+# ----------------------------------------------------------------------------
+PHOTO_MAX_BYTES = 10_000_000
+
+
+def _uploads_dir() -> Path:
+    base = Path(os.environ.get("SHOPFLOOR_DB") or db.DEFAULT_DB).resolve().parent
+    d = base / "uploads"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def _safe_sid(session_id: str) -> str:
+    return "".join(c for c in (session_id or "") if c.isalnum())[:32]
+
+
+def session_photo_path(session_id: str) -> Path:
+    return _uploads_dir() / f"{_safe_sid(session_id)}.jpg"
+
+
+def save_session_photo(session_id: str, data: bytes) -> dict:
+    sid = _safe_sid(session_id)
+    if not sid:
+        raise ValueError("bad session id")
+    if not data:
+        raise ValueError("empty file")
+    if len(data) > PHOTO_MAX_BYTES:
+        raise ValueError("file too large")
+    path = session_photo_path(sid)
+    path.write_bytes(data)
+    return {"session_id": sid, "bytes": len(data)}
+
+
+def session_photo(session_id: str) -> Path | None:
+    path = session_photo_path(session_id)
+    return path if path.exists() else None
+
+
+def delete_session_photo(session_id: str) -> bool:
+    path = session_photo_path(session_id)
+    if path.exists():
+        path.unlink()
+        return True
+    return False
 
 
 # ----------------------------------------------------------------------------
@@ -704,12 +755,15 @@ def confirm_and_commit(session_id: str, digest: str | None, *,
                     part_text = ("No part needed" if not draft.part_sku else
                                  f"{draft.part_name} reserved" if reservation else
                                  f"{draft.part_name or 'part'} NOT reserved (out of stock)")
+                    photo = session_photo(session_id)
                     body_msg = (f"WO#{wo_id} {draft.machine_id}: {draft.symptom} "
                                 f"[{draft.priority}]. Fix: {draft.fix} "
-                                f"(ref {draft.source}). Part: {part_text}.")
+                                f"(ref {draft.source}). Part: {part_text}."
+                                + (" Photo from operator attached." if photo else ""))
                     notification = send_whatsapp(
                         conn, tech["whatsapp"], tech["name"], body_msg,
                         commit=False, plant_id=settings.plant_id,
+                        image_path=str(photo) if photo else None,
                     )
 
             actions = [

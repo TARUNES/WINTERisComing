@@ -280,6 +280,38 @@ async def ingest_upload(
     return result
 
 
+@app.post("/session/{sid}/photo")
+async def upload_session_photo(sid: str, file: UploadFile = File(...)):
+    """Operator attaches ONE fault photo to the call; sent to the technician at commit.
+
+    Optional and additive: if nothing is uploaded, work orders behave as before.
+    """
+    ctype = (file.content_type or "").lower()
+    if not ctype.startswith("image/"):
+        raise HTTPException(415, "only image files are allowed")
+    data = await file.read()
+    if len(data) > service.PHOTO_MAX_BYTES:
+        raise HTTPException(413, "image too large (max 10 MB)")
+    try:
+        result = service.save_session_photo(sid, data)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return {"ok": True, **result}
+
+
+@app.get("/session/{sid}/photo")
+def get_session_photo(sid: str):
+    path = service.session_photo(sid)
+    if not path:
+        raise HTTPException(404, "no photo")
+    return FileResponse(str(path), media_type="image/jpeg")
+
+
+@app.delete("/session/{sid}/photo")
+def delete_session_photo(sid: str):
+    return {"deleted": service.delete_session_photo(sid)}
+
+
 @app.get("/ingest/documents")
 def ingest_documents():
     return list_documents(conn)
@@ -608,14 +640,14 @@ def qr_sheet(request: Request, base: str | None = None):
                           "ORDER BY id", (settings.plant_id,)):
         cards.append(
             f'<div class="card"><img src="/qr/{m["id"]}.svg{suffix}" alt="QR {m["id"]}">'
-            f'<h2>{m["id"]}</h2><p>{m["name"]} Â· Line {m["line"]}</p>'
+            f'<h2>{m["id"]}</h2><p>{m["name"]} · Line {m["line"]}</p>'
             f'<small>Scan to report a fault</small></div>'
         )
     shown = html.escape(_qr_base(request, base))
     return f"""<!doctype html><html><head><meta charset="utf-8">
 <title>ShopFloor Voice machine QR stickers</title>
 <link rel="stylesheet" href="/static/qr.css?v=4"></head>
-<body><h1>Machine QR stickers Â· {settings.plant_name}</h1>
+<body><h1>Machine QR stickers · {settings.plant_name}</h1>
 <p>Scanning opens ShopFloor Voice with that machine already selected.</p>
 <p><small>Links point to {shown}</small></p>
 <div class="grid">{''.join(cards)}</div></body></html>"""

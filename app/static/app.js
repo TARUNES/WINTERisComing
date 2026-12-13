@@ -467,7 +467,7 @@
           setTimeout(() => sendText(c), 900);
         }
         break;
-      case "readback_confirmed": closeSheets(); break;
+      case "readback_confirmed": closeSheets(); clearPhotoAfterFiling(); break;
       case "action":
         if (ev.status === "rejected") sys(`Blocked: ${ev.detail}`, "warn");
         else if (ev.tool === "work_order" && ev.wo_id) {
@@ -882,6 +882,51 @@
     if (id) window.open(`/api/calls/${encodeURIComponent(id)}/summary?format=md`, "_blank", "noopener");
     else sys("No call yet", "warn");
   });
+
+  // ---- fault photo (optional): one image attached to the current call ----
+  function resetPhotoUi() {
+    $("photoPreview").classList.add("hidden");
+    $("photoPreview").removeAttribute("src");
+    $("photoClear").classList.add("hidden");
+    $("photoBtn").textContent = "Add photo";
+  }
+  $("photoBtn").addEventListener("click", () => $("photoInput").click());
+  $("photoInput").addEventListener("change", async (e) => {
+    const file = e.target.files && e.target.files[0];
+    e.target.value = "";
+    if (!file) return;
+    const id = sid || http.sid;
+    if (!id) { sys("Start a call first", "warn"); return; }
+    if (file.size > 10000000) { sys("Photo too large (max 10 MB)", "warn"); return; }
+    const form = new FormData();
+    form.append("file", file);
+    $("photoBtn").textContent = "Uploading…";
+    try {
+      const r = await fetch(`/session/${encodeURIComponent(id)}/photo`, { method: "POST", body: form });
+      if (!r.ok) throw new Error("upload");
+      const prev = $("photoPreview");
+      prev.src = URL.createObjectURL(file);
+      prev.classList.remove("hidden");
+      $("photoClear").classList.remove("hidden");
+      $("photoBtn").textContent = "Change photo";
+      sys("Photo attached", "ok");
+    } catch {
+      $("photoBtn").textContent = "Add photo";
+      sys("Photo upload failed", "warn");
+    }
+  });
+  $("photoClear").addEventListener("click", async () => {
+    const id = sid || http.sid;
+    if (id) { try { await fetch(`/session/${encodeURIComponent(id)}/photo`, { method: "DELETE" }); } catch (_) { /* ignore */ } }
+    resetPhotoUi();
+  });
+  // After a work order is filed, the photo has been sent; clear it so the next
+  // fault on the same call starts without the previous photo.
+  async function clearPhotoAfterFiling() {
+    const id = sid || http.sid;
+    if (id) { try { await fetch(`/session/${encodeURIComponent(id)}/photo`, { method: "DELETE" }); } catch (_) { /* ignore */ } }
+    resetPhotoUi();
+  }
 
   function renderScenarios() {
     const wrap = $("scenarioList");

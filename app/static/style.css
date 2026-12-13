@@ -314,3 +314,11 @@ body.op { min-height: 100vh; min-height: 100dvh; overflow: hidden; background: v
 }
 
 .secure-warn { position: absolute; top: calc(env(safe-area-inset-top, 0px) + 58px); left: 50%; transform: translateX(-50%); z-index: 5; margin: 0; padding: 5px 12px; border-radius: 999px; font-size: 12px; font-weight: 700; color: #1a0b02; background: var(--warn); }
+
+/* Operator fault photo (Options sheet) */
+.photo-preview {
+  width: 100%; max-height: 180px; object-fit: cover;
+  border-radius: var(--radius-sm); margin-top: 8px;
+  border: 1px solid var(--line);
+}
+.opt-hint { font-size: 12px; color: var(--ink-3); margin: 6px 0 0; }
