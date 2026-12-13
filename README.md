@@ -1,4 +1,4 @@
-# ShopFloor Voice
+# TheFloor Voice
 
 **Voice-first maintenance assistant for small factories.** An operator speaks a machine
 fault in their own language; ShopFloor Voice finds how the plant fixed it before, shows the
