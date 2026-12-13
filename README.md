@@ -1,6 +1,6 @@
 # TheFloor Voice
 
-**Voice-first maintenance assistant for small factories.** An operator speaks a machine
+**Voice-first maintenance assistant for factories.** An operator speaks a machine
 fault in their own language; ShopFloor Voice finds how the plant fixed it before, shows the
 exact maker-manual page, reads a work order back, and files it to the right technician only
 after a clear yes. Hazards go straight to a human.
